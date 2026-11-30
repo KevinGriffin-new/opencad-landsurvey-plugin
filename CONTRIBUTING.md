@@ -94,7 +94,7 @@ The plugin is a `cdylib` loaded by Open CAD Studio, and it is pinned to an
 **exact host build**. A binary built for one release is refused by any other.
 
 The current pin is the `tag` field in [`host-build.json`](host-build.json)
-(today that is v2026.47; the file is the source of truth when it changes).
+(it moves with each re-pin, so check the file rather than any version quoted elsewhere).
 Keep any `codec::` types you touch within what that release exposes;
 maintainers handle a re-pin to a newer host.
 
