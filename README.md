@@ -89,6 +89,14 @@ assets. The host picks the asset matching the user's OS/arch and reads
 > `ocs_plugin_api` / `acadrust` versions as the host. The
 > `ocs_plugin_api_version` symbol gates the API version at load time.
 
+## Contributing
+
+Bug reports, documentation improvements, and new `LS_*` commands are welcome.
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a large pull
+request — it covers the engine/plugin split, drawing conventions, tests, and
+the host ABI pin. Feature ideas can start as a
+[feature proposal](https://github.com/KevinGriffin-new/opencad-landsurvey-plugin/issues/new?template=feature_proposal.md).
+
 ## License
 
 GPL-3.0-only, matching Open CAD Studio.
