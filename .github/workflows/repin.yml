@@ -271,9 +271,12 @@ jobs:
           mkdir -p "$STAGE/plugins/opencad.landsurvey"
           python3 .github/scripts/build_metadata.py --output "$STAGE/plugins/opencad.landsurvey/plugin.toml"
           cp target/release/libopencad_landsurvey_plugin.so "$STAGE/plugins/opencad.landsurvey/"
+          # v2026.49+ loads a dropped-in plugin only once plugin.lock.json approves its hash.
+          python3 .github/scripts/plugin_lock.py "$STAGE/plugins" opencad.landsurvey libopencad_landsurvey_plugin.so
           printf '1,5000.00,5000.00,100.00,IPF\n2,5100.00,5050.00,101.25,IPF\n3,5200.00,4980.00,99.80,MON\n' \
             > "$STAGE/points.csv"
           {
+            echo '{"op":"plugins"}'
             echo '{"op":"new"}'
             echo "{\"op\":\"run\",\"cmd\":\"LS_PNEZD $STAGE/points.csv\"}"
             echo '{"op":"entities"}'
@@ -285,7 +288,12 @@ jobs:
           import json
 
           replies = [json.loads(l) for l in open("/tmp/serve.out") if l.startswith("{")]
-          # ready banner, new, LS_PNEZD, entities, layers, LS_INVERSE
+          # ready banner, plugins, new, LS_PNEZD, entities, layers, LS_INVERSE
+          plugins = next(r for r in replies if "installed" in r)
+          ours = next((p for p in plugins["installed"] if p["id"] == "opencad.landsurvey"), None)
+          assert ours is not None, f"host did not discover the plugin: {plugins['installed']}"
+          assert ours.get("trust", "approved") == "approved" and ours.get("error") is None, \
+              f"host did not load the plugin: {ours}"
           pnezd = next(r for r in replies if r.get("cmd", "").startswith("LS_PNEZD"))
           assert pnezd["added"] == 6, f"LS_PNEZD drew {pnezd['added']} entities, expected 6 (3 points + 3 labels)"
           ents = next(r for r in replies if "by_type" in r and r["total"] > 0)
