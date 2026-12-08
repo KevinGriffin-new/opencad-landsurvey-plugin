@@ -276,7 +276,6 @@ jobs:
           printf '1,5000.00,5000.00,100.00,IPF\n2,5100.00,5050.00,101.25,IPF\n3,5200.00,4980.00,99.80,MON\n' \
             > "$STAGE/points.csv"
           {
-            echo '{"op":"plugins"}'
             echo '{"op":"new"}'
             echo "{\"op\":\"run\",\"cmd\":\"LS_PNEZD $STAGE/points.csv\"}"
             echo '{"op":"entities"}'
@@ -288,12 +287,10 @@ jobs:
           import json
 
           replies = [json.loads(l) for l in open("/tmp/serve.out") if l.startswith("{")]
-          # ready banner, plugins, new, LS_PNEZD, entities, layers, LS_INVERSE
-          plugins = next(r for r in replies if "installed" in r)
-          ours = next((p for p in plugins["installed"] if p["id"] == "opencad.landsurvey"), None)
-          assert ours is not None, f"host did not discover the plugin: {plugins['installed']}"
-          assert ours.get("trust", "approved") == "approved" and ours.get("error") is None, \
-              f"host did not load the plugin: {ours}"
+          # ready banner, new, LS_PNEZD, entities, layers, LS_INVERSE
+          unknown = [r["error"] for r in replies if "Unknown command: LS_" in r.get("error", "")]
+          assert not unknown, ("host did not load the plugin (check discovery, api_version "
+                               f"and plugin.lock.json approval): {unknown}")
           pnezd = next(r for r in replies if r.get("cmd", "").startswith("LS_PNEZD"))
           assert pnezd["added"] == 6, f"LS_PNEZD drew {pnezd['added']} entities, expected 6 (3 points + 3 labels)"
           ents = next(r for r in replies if "by_type" in r and r["total"] > 0)
