@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+from plugin_lock import approve
+
 
 def check_replies(stdout):
     replies = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
@@ -33,6 +35,7 @@ def run(exe, package, output, host_record=None):
         plugin.mkdir(parents=True)
         shutil.copy2(package / "plugin.toml", plugin)
         shutil.copy2(package / "opencad.landsurvey-windows-x86_64.dll", plugin)
+        approve(stage / "plugins", "opencad.landsurvey", "opencad.landsurvey-windows-x86_64.dll")
         (stage / "points.csv").write_text("1,5000,5000,100,IPF\n2,5100,5050,101.25,IPF\n3,5200,4980,99.8,MON\n")
         for name, z in (("top", 2), ("bottom", 0)):
             (stage / f"{name}.csv").write_text(
