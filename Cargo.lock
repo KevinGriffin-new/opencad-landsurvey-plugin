@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acadrust"
 version = "0.6.9"
-source = "git+https://github.com/hakanaktt/acadrust.git?rev=a5276862ad93bd522ed52679bb3f2974e3b2985b#a5276862ad93bd522ed52679bb3f2974e3b2985b"
+source = "git+https://github.com/hakanaktt/acadrust.git?rev=5dc5c6c06044574681f76afb4304b209883e667b#5dc5c6c06044574681f76afb4304b209883e667b"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "ocs_plugin_api"
 version = "0.2.1"
-source = "git+https://github.com/HakanSeven12/OpenCADStudio?rev=b261dd3cec12fae011c9560deeac9fa09ecbc1a7#b261dd3cec12fae011c9560deeac9fa09ecbc1a7"
+source = "git+https://github.com/HakanSeven12/OpenCADStudio?rev=ea0f51e65c546198bba333c95afff016d5f1866f#ea0f51e65c546198bba333c95afff016d5f1866f"
 dependencies = [
  "bincode",
  "cargo-lock",
@@ -593,7 +593,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opencad-landsurvey-plugin"
-version = "0.4.32"
+version = "0.4.33"
 dependencies = [
  "landsurvey",
  "ocs_plugin_api",
@@ -603,7 +603,7 @@ dependencies = [
 [[package]]
 name = "opencaddocument"
 version = "0.1.0"
-source = "git+https://github.com/HakanSeven12/opencaddocument.git?rev=2b9c8db176d2c5145f3eebc1358a75ab90df0cd1#2b9c8db176d2c5145f3eebc1358a75ab90df0cd1"
+source = "git+https://github.com/HakanSeven12/opencaddocument.git?rev=def3ebf3ee8da55578233f18ef2c4e818d7124f6#def3ebf3ee8da55578233f18ef2c4e818d7124f6"
 dependencies = [
  "acadrust",
  "serde",
@@ -886,9 +886,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphasher"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "slab"
