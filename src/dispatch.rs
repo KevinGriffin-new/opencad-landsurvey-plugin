@@ -594,7 +594,7 @@ fn point_label_cmd(host: &mut dyn HostApi, cmd: &str) {
 
 /// The Land Survey points in the drawing (entities tagged `LANDSURVEY_POINT`),
 /// with their handles, in handle order.
-fn survey_points(host: &dyn HostApi) -> Vec<(codec::Handle, pnezd::PnezdPoint)> {
+pub(crate) fn survey_points(host: &dyn HostApi) -> Vec<(codec::Handle, pnezd::PnezdPoint)> {
     let mut points: Vec<(codec::Handle, pnezd::PnezdPoint)> = Vec::new();
     for e in host.document().entities() {
         if let (EntityType::Point(p), Some((number, description))) = (e, named_tag(e, XDATA_POINT)) {
@@ -638,7 +638,7 @@ fn resolve_point<'a>(
 }
 
 /// The first point named `number` (exact match after trimming).
-fn point_by_number<'a>(
+pub(crate) fn point_by_number<'a>(
     points: &'a [(codec::Handle, pnezd::PnezdPoint)],
     number: &str,
 ) -> Option<&'a pnezd::PnezdPoint> {
@@ -648,7 +648,7 @@ fn point_by_number<'a>(
 
 /// The selected entities as survey points (labels resolved to their points),
 /// in selection order, each point once.
-fn selected_points(host: &dyn HostApi) -> Vec<pnezd::PnezdPoint> {
+pub(crate) fn selected_points(host: &dyn HostApi) -> Vec<pnezd::PnezdPoint> {
     let selection = host.selection();
     if selection.is_empty() {
         return Vec::new();
@@ -1207,26 +1207,45 @@ fn surface_from_drawing(host: &mut dyn HostApi, name: String, picked: bool) {
         }
         selected
     };
+    if let Err(e) = surface_from_points(host, &points, &name) {
+        host.push_error(&format!("LS_SURFACE: {e}"));
+    }
+}
+
+/// Build, draw and keep a TIN named `name` from survey points.
+pub(crate) fn surface_from_points(
+    host: &mut dyn HostApi,
+    points: &[pnezd::PnezdPoint],
+    name: &str,
+) -> Result<SurfaceStats, String> {
     if points.len() < 3 {
-        host.push_error(&format!(
-            "LS_SURFACE: {} Land Survey point(s) chosen; a surface needs at least 3.",
-            points.len()
-        ));
-        return;
+        return Err(format!("{} Land Survey point(s) chosen; a surface needs at least 3.", points.len()));
     }
     let nodes: Vec<[f64; 3]> = points.iter().map(|p| [p.easting, p.northing, p.elevation]).collect();
     let surf = Surface::from_points(&nodes);
     if surf.triangles.is_empty() {
-        host.push_error("LS_SURFACE: the chosen points are all in a line; no triangles to build.");
-        return;
+        return Err("the chosen points are all in a line; no triangles to build.".to_string());
     }
-    store_and_draw_surface(host, surf, &name);
+    Ok(store_and_draw_surface(host, surf, name))
+}
+
+/// What [`store_and_draw_surface`] built.
+#[derive(Debug)]
+pub(crate) struct SurfaceStats {
+    pub name: String,
+    pub layer: String,
+    pub points: usize,
+    pub triangles: usize,
+    pub edges: usize,
+    /// TIN edges of an earlier surface of the same name that were removed.
+    pub replaced_edges: usize,
+    pub plan_area: f64,
 }
 
 /// Draw `surf` as TIN edges on `LS-TIN-<name>`, replacing the edges of an
 /// earlier surface of the same name, and keep it for LS_VOLUME / LS_DATUM /
 /// LS_CONTOURS.
-fn store_and_draw_surface(host: &mut dyn HostApi, surf: Surface, name: &str) {
+fn store_and_draw_surface(host: &mut dyn HostApi, surf: Surface, name: &str) -> SurfaceStats {
     let layer = format!("LS-TIN-{name}");
     host.push_undo("LS_SURFACE");
     let old: Vec<codec::Handle> = host
@@ -1249,6 +1268,15 @@ fn store_and_draw_surface(host: &mut dyn HostApi, surf: Surface, name: &str) {
         "LS_SURFACE: stored \"{name}\" — {npts} pts, {ntri} triangles, {edges} TIN edges on \
          layer {layer}{replaced}; plan area {area:.3}. (Use it in LS_VOLUME / LS_DATUM by name.)"
     ));
+    SurfaceStats {
+        name: name.to_string(),
+        layer,
+        points: npts,
+        triangles: ntri,
+        edges,
+        replaced_edges: removed,
+        plan_area: area,
+    }
 }
 
 /// Interactive `LS_SURFACE`: gather a selection of Land Survey points (click
@@ -2630,11 +2658,6 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
         _ if is_helmert_mode(rest) => ("", rest.to_ascii_lowercase()),
         _ => (rest, String::new()),
     };
-    let apply = mode == "apply";
-    let stages = mode == "stages";
-    let teach = mode == "teach";
-    let anim = teach || mode == "anim";
-
     // Control pairs `((srcE, srcN), (dstE, dstN))`, with each pair's point
     // numbers when they come from the drawing.
     let (pairs, numbers): ControlPairs =
@@ -2693,19 +2716,49 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
                 }
             }
         };
-    if pairs.len() < 2 {
-        host.push_error(&format!("LS_HELMERT: {} control pair(s); need at least 2.", pairs.len()));
-        return;
+    if let Err(e) = helmert_fit(host, &pairs, &numbers, &mode) {
+        host.push_error(&format!("LS_HELMERT: {e}"));
     }
-    let steps = match transform::helmert_fit_explained(&pairs) {
-        Ok(s) => s,
-        Err(e) => {
-            host.push_error(&format!("LS_HELMERT: {e}"));
-            return;
-        }
-    };
+}
+
+/// What [`helmert_fit`] found and did.
+#[derive(Debug)]
+pub(crate) struct HelmertOutcome {
+    pub scale: f64,
+    /// Counter-clockwise, degrees.
+    pub rotation_deg: f64,
+    /// `(E, N)` translation.
+    pub translation: (f64, f64),
+    pub rms: f64,
+    pub max_residual: f64,
+    pub residuals: Vec<f64>,
+    /// Entities moved by `apply`, when applied.
+    pub applied: Option<usize>,
+    /// Target points (with their labels) `apply` left in place.
+    pub kept_targets: usize,
+    /// Entities drawn by `stages`, when drawn.
+    pub stage_entities: Option<usize>,
+}
+
+/// Fit a Helmert transform to `pairs`, report it, and carry out `mode`
+/// (`apply`, `stages`, `anim`, `teach` or empty). `numbers` holds each pair's
+/// source and target point numbers when the pairs come from the drawing.
+pub(crate) fn helmert_fit(
+    host: &mut dyn HostApi,
+    pairs: &[ControlPair],
+    numbers: &[(String, String)],
+    mode: &str,
+) -> Result<HelmertOutcome, String> {
+    let apply = mode == "apply";
+    let stages = mode == "stages";
+    let teach = mode == "teach";
+    let anim = teach || mode == "anim";
+    if pairs.len() < 2 {
+        return Err(format!("{} control pair(s); need at least 2.", pairs.len()));
+    }
+    let steps = transform::helmert_fit_explained(pairs).map_err(|e| e.to_string())?;
     let t = steps.transform;
-    let (res, rms) = transform::fit_residuals(&t, &pairs);
+    let (res, rms) = transform::fit_residuals(&t, pairs);
     let max = res.iter().cloned().fold(0.0_f64, f64::max);
 
     // The fit, as 7 explicit steps.
@@ -2736,9 +2789,21 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
         }
     }
 
+    let mut outcome = HelmertOutcome {
+        scale: t.scale(),
+        rotation_deg: t.rotation_deg(),
+        translation: (t.c, t.d),
+        rms,
+        max_residual: max,
+        residuals: res.clone(),
+        applied: None,
+        kept_targets: 0,
+        stage_entities: None,
+    };
     if stages {
         host.push_undo("LS_HELMERT stages");
-        let n = draw_helmert_stages(host, &steps, &pairs, max);
+        let n = draw_helmert_stages(host, &steps, pairs, max);
+        outcome.stage_entities = Some(n);
         host.bump_geometry();
         host.set_dirty();
         host.push_output(&format!(
@@ -2747,7 +2812,7 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
     }
 
     if anim {
-        match viz::helmert_anim_svg(&pairs, teach) {
+        match viz::helmert_anim_svg(pairs, teach) {
             Ok(svg) => write_anim_file(host, "helmert", &svg),
             Err(e) => host.push_error(&format!("LS_HELMERT: {e}")),
         }
@@ -2801,12 +2866,18 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
             "LS_HELMERT: applied fit to {count} entit{}{kept}.",
             if count == 1 { "y" } else { "ies" }
         ));
+        outcome.applied = Some(count);
+        outcome.kept_targets = if fixed.is_empty() { 0 } else { targets.len() };
     }
+    Ok(outcome)
 }
 
 /// Control pairs `((srcE, srcN), (dstE, dstN))`, with each pair's source and
 /// target point numbers when they come from the drawing (empty from a file).
-type ControlPairs = (Vec<((f64, f64), (f64, f64))>, Vec<(String, String)>);
+type ControlPairs = (Vec<ControlPair>, Vec<(String, String)>);
+
+/// One control pair `((srcE, srcN), (dstE, dstN))`.
+pub(crate) type ControlPair = ((f64, f64), (f64, f64));
 
 /// An `LS_HELMERT` mode keyword.
 fn is_helmert_mode(word: &str) -> bool {
@@ -2980,17 +3051,44 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
         ));
         return;
     }
+    if let Err(e) = resect_solve(host, &shots, want_anim) {
+        host.push_error(&format!("LS_RESECT: {e}"));
+    }
+}
+
+/// What [`resect_solve`] found.
+#[derive(Debug)]
+pub(crate) struct ResectOutcome {
+    /// `(E, N)` of the occupied station.
+    pub station: (f64, f64),
+    /// `combined` or `three_point`.
+    pub method: &'static str,
+    /// Grid azimuth = reading + orientation.
+    pub orientation_deg: f64,
+    pub scale: Option<f64>,
+    pub rms: Option<f64>,
+    /// Per-shot residuals (combined only), by point name.
+    pub residuals: Vec<(String, f64)>,
+    pub amplification: Option<f64>,
+    pub warning: Option<String>,
+    pub drawn_rays: usize,
+}
+
+/// Solve the station from `shots`, report it, and draw it: combined
+/// (direction + distance) with ≥2 distances, else angle-only three-point.
+pub(crate) fn resect_solve(
+    host: &mut dyn HostApi,
+    shots: &[resection::ResectionShot],
+    want_anim: bool,
+) -> Result<ResectOutcome, String> {
+    if shots.len() < 2 {
+        return Err(format!("{} usable shot(s); need at least 2.", shots.len()));
+    }
     let with_dist = shots.iter().filter(|s| s.distance.is_some()).count();
 
     // Solve: combined (≥2 distances) else angle-only three-point (exactly 3).
-    let (station, caption): ((f64, f64), String) = if with_dist >= 2 {
-        let r = match resection::resection_combined(&shots) {
-            Ok(r) => r,
-            Err(e) => {
-                host.push_error(&format!("LS_RESECT: {e}"));
-                return;
-            }
-        };
+    let (station, caption, mut outcome): ((f64, f64), String, ResectOutcome) = if with_dist >= 2 {
+        let r = resection::resection_combined(shots).map_err(|e| e.to_string())?;
         host.push_output("LS_RESECT — combined (direction + distance, least-squares):");
         host.push_output(&format!("  station (E,N) : {:.4}, {:.4}", r.station.0, r.station.1));
         host.push_output(&format!(
@@ -3014,15 +3112,20 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
             "combined resection \u{b7} orient {:.3}\u{b0} \u{b7} scale {:.5} \u{b7} RMS {:.4}",
             r.orientation_deg, r.scale, r.rms
         );
-        (r.station, cap)
-    } else if shots.len() == 3 && with_dist == 0 {
-        let r = match resection::resection_three_point_shots(&shots) {
-            Ok(r) => r,
-            Err(e) => {
-                host.push_error(&format!("LS_RESECT: {e}"));
-                return;
-            }
+        let outcome = ResectOutcome {
+            station: r.station,
+            method: "combined",
+            orientation_deg: r.orientation_deg,
+            scale: Some(r.scale),
+            rms: Some(r.rms),
+            residuals: r.residuals.clone(),
+            amplification: None,
+            warning: r.scale_blunder(1e-3).then(|| "scale strays from 1.0 (distance/EDM blunder?)".to_string()),
+            drawn_rays: 0,
         };
+        (r.station, cap, outcome)
+    } else if shots.len() == 3 && with_dist == 0 {
+        let r = resection::resection_three_point_shots(shots).map_err(|e| e.to_string())?;
         host.push_output("LS_RESECT — angle-only three-point (Tienstra):");
         host.push_output(&format!("  station (E,N) : {:.4}, {:.4}", r.station.0, r.station.1));
         host.push_output(&format!(
@@ -3046,14 +3149,25 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
             "angle-only three-point \u{b7} orient {:.3}\u{b0} \u{b7} amplification {:.1}x",
             r.orientation_deg, r.amplification
         );
-        (r.station, cap)
+        let outcome = ResectOutcome {
+            station: r.station,
+            method: "three_point",
+            orientation_deg: r.orientation_deg,
+            scale: None,
+            rms: None,
+            residuals: Vec::new(),
+            amplification: Some(r.amplification),
+            warning: (r.amplification > resection::DANGER_CIRCLE_WARN_AMPLIFICATION)
+                .then(|| "near the danger circle".to_string()),
+            drawn_rays: 0,
+        };
+        (r.station, cap, outcome)
     } else {
-        host.push_error(&format!(
-            "LS_RESECT: need >=2 distance shots (combined) or exactly 3 angle shots \
+        return Err(format!(
+            "need >=2 distance shots (combined) or exactly 3 angle shots \
              (three-point); got {} shots, {with_dist} with distances.",
             shots.len()
         ));
-        return;
     };
     // Survey points need a visible point style.
     {
@@ -3073,7 +3187,7 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
         "LS-RESECT-STATION",
     );
     let mut spread = 0.0_f64;
-    for s in &shots {
+    for s in shots {
         add_on_layer(
             host,
             EntityType::Point(CadPoint::at(Vector3::new(s.known.0, s.known.1, 0.0))),
@@ -3115,6 +3229,8 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
         let svg = viz::resection_anim_svg(&knowns, &names, station, &caption);
         write_anim_file(host, "resection", &svg);
     }
+    outcome.drawn_rays = shots.len();
+    Ok(outcome)
 }
 
 /// Shots typed as `<point>,<direction>[,<distance>]`, one per whitespace-
@@ -6497,6 +6613,102 @@ SS,OP33,FP27,AR0.00000,ZE93.43130,SD45.3524,--CHK 27
         host.log.clear();
         assert!(dispatch_verb(&mut host, "LS_RESECT", "LS_RESECT 1,10,50 9,20,50"));
         assert!(host.log.last().unwrap().contains("no Land Survey point numbered \"9\""), "{:?}", host.log);
+    }
+
+    /// Run AI tool `name` and parse its JSON result.
+    fn call_tool(host: &mut TestHost, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        crate::tools::call(host, name, &args.to_string()).map(|text| serde_json::from_str(&text).expect("tool result is JSON"))
+    }
+
+    /// Every tool has a client-addressable name and an object schema that parses.
+    #[test]
+    fn tool_schemas_are_object_json() {
+        let tools = crate::tools::tools();
+        assert_eq!(tools.len(), 3);
+        for t in &tools {
+            assert!(t.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'), "{}", t.name);
+            let schema: serde_json::Value = serde_json::from_str(&t.input_schema)
+                .unwrap_or_else(|e| panic!("{} schema: {e}\n{}", t.name, t.input_schema));
+            assert_eq!(schema["type"], "object", "{}", t.name);
+            assert_eq!(schema["additionalProperties"], false, "{}", t.name);
+        }
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 3, "tool names repeat");
+    }
+
+    /// #89 tools: `ls_build_surface` builds from listed point numbers
+    /// (strings or integers) and refuses an unknown one.
+    #[test]
+    fn tool_builds_surface_from_listed_points() {
+        let _lock = finish_lock();
+        let (mut host, _) = five_point_drawing("tool_surf");
+        let out = call_tool(&mut host, "ls_build_surface", serde_json::json!({"name": "t89tool", "points": ["1", "2", 3, "4"]})).unwrap();
+        assert_eq!(out["surface"], "T89TOOL");
+        assert_eq!(out["source"], "points");
+        assert_eq!(out["points"], 4);
+        assert_eq!(out["edges"].as_u64().unwrap() as usize, tin_edges(&host, "T89TOOL"));
+        assert!(out["plan_area"].as_f64().unwrap() > 0.0);
+
+        // Nothing listed or selected: every point.
+        let out = call_tool(&mut host, "ls_build_surface", serde_json::json!({"name": "t89tool"})).unwrap();
+        assert_eq!((out["source"].as_str(), out["points"].as_u64()), (Some("all"), Some(5)));
+        assert!(out["replaced_edges"].as_u64().unwrap() > 0);
+
+        let err = call_tool(&mut host, "ls_build_surface", serde_json::json!({"points": ["1", "2", "77"]})).unwrap_err();
+        assert!(err.contains("\"77\""), "{err}");
+        assert!(call_tool(&mut host, "ls_nope", serde_json::json!({})).unwrap_err().contains("unknown tool"));
+    }
+
+    /// #89 tools: `ls_helmert` returns the fit and applies it with the
+    /// targets kept in place.
+    #[test]
+    fn tool_helmert_fits_and_applies() {
+        let _lock = finish_lock();
+        let (mut host, map) = helmert_drawing();
+        let pairs = serde_json::json!([{"source": 1, "target": "101"}, {"source": "2", "target": 102}, {"source": "3", "target": "103"}]);
+        let out = call_tool(&mut host, "ls_helmert", serde_json::json!({"pairs": pairs})).unwrap();
+        assert!((out["scale"].as_f64().unwrap() - 1.0002).abs() < 1e-9, "{out}");
+        assert!((out["rotation_deg"].as_f64().unwrap() - 30.0).abs() < 1e-7, "{out}");
+        assert!(out["rms"].as_f64().unwrap() < 1e-6);
+        assert_eq!(out["residuals"][1]["source"], "2");
+        assert!(out["applied_entities"].is_null());
+
+        let out = call_tool(&mut host, "ls_helmert", serde_json::json!({"pairs": pairs, "mode": "apply"})).unwrap();
+        assert_eq!(out["kept_target_points"], 3);
+        assert!(out["applied_entities"].as_u64().unwrap() >= 3);
+        let p1 = survey_points(&host).into_iter().find(|(_, p)| p.number == "1").unwrap().1;
+        let want = map(1000.0, 5000.0);
+        assert!((p1.easting - want.0).abs() < 1e-6 && (p1.northing - want.1).abs() < 1e-6);
+    }
+
+    /// #89 tools: `ls_resect` returns the solved station.
+    #[test]
+    fn tool_resect_returns_the_station() {
+        let _lock = finish_lock();
+        let mut host = TestHost::new();
+        let knowns = [(1, 1000.0, 5000.0), (2, 1100.0, 5000.0), (3, 1050.0, 5100.0)];
+        for (num, e, n) in knowns {
+            assert!(dispatch_verb(&mut host, "LS_POINT", &format!("LS_POINT {n} {e} 100 CP number={num}")));
+        }
+        let (se, sn) = (1040.0_f64, 5030.0_f64);
+        let shots: Vec<serde_json::Value> = knowns
+            .iter()
+            .map(|(num, e, n)| {
+                serde_json::json!({
+                    "point": num,
+                    "direction": (e - se).atan2(n - sn).to_degrees().rem_euclid(360.0),
+                    "distance": (e - se).hypot(n - sn),
+                })
+            })
+            .collect();
+        let out = call_tool(&mut host, "ls_resect", serde_json::json!({"shots": shots})).unwrap();
+        assert_eq!(out["method"], "combined");
+        assert!((out["station"]["e"].as_f64().unwrap() - se).abs() < 1e-6, "{out}");
+        assert!((out["station"]["n"].as_f64().unwrap() - sn).abs() < 1e-6, "{out}");
+        assert_eq!(out["rays"], 3);
+        assert_eq!(out["residuals"].as_array().unwrap().len(), 3);
     }
 
     #[test]

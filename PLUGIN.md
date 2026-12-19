@@ -84,6 +84,24 @@ triangles and contour topologies where more than two segments meet at
 one crossing. It also rejects invalid intervals, non-finite TIN nodes,
 and elevation ranges exceeding 10,000 intervals.
 
+## AI tools (MCP)
+
+The plugin offers three tools to clients of the host's automation bridge,
+the MCP server in OpenCADStudio (host API v25 `tools()` / `call_tool()`). The
+host lists them with the plugin (`plugins` read op), checks each call's
+arguments against the tool's JSON Schema, and wraps the call in one undo step.
+Each runs the same code as its command and returns JSON. Point numbers may be
+strings or integers.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `ls_build_surface` | `name?` (default `POINTS`), `points?` (point numbers, ≥3; default: the selected points, else all) | `surface`, `layer`, `source`, `points`, `triangles`, `edges`, `replaced_edges`, `plan_area` |
+| `ls_helmert` | `pairs` (`[{source, target}]`, ≥2), `mode?` (`fit` default, `stages`, `apply`) | `scale`, `rotation_deg`, `translation {e, n}`, `rms`, `max_residual`, `residuals [{source, target, residual}]`, `applied_entities`, `kept_target_points`, `stage_entities` |
+| `ls_resect` | `shots` (`[{point, direction, distance?}]`, ≥2; direction in decimal degrees) | `station {e, n}`, `method` (`combined` / `three_point`), `orientation_deg`, `scale`, `rms`, `residuals`, `amplification`, `warning`, `rays` |
+
+Other commands are reachable through the host's generic `run` op as command
+lines (e.g. `LS_PNEZD <path> penzd`).
+
 ## XDATA
 
 Domain data is stored on entities as XDATA (registered APPIDs, so it
