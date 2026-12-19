@@ -48,6 +48,10 @@ ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio", rev = 
 # checks the lockfile resolved exactly one.
 codec = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "def3ebf3ee8da55578233f18ef2c4e818d7124f6", features = ["serde"] }
 
+# Arguments and results of the AI tools (src/tools.rs). Already in the graph
+# through ocs_plugin_api's `host` feature, so this adds no crate.
+serde_json = "1"
+
 # Layer-C engine — host-free COGO / PNEZD / plan parsing (std + serde only).
 landsurvey = { path = "crates/landsurvey" }
 

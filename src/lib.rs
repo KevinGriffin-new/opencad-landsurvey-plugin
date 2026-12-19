@@ -9,7 +9,7 @@
 //! (`crates/landsurvey/`); [`dispatch`] is the glue that wraps it in commands,
 //! entities, and XDATA.
 
-use ocs_plugin_api::host::{BuiltinPlugin, HostApi};
+use ocs_plugin_api::host::{BuiltinPlugin, HostApi, PluginTool};
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::CadModule;
 
@@ -19,6 +19,7 @@ mod dispatch;
 mod landxml_draw;
 mod ribbon;
 mod state;
+mod tools;
 
 /// Reverse-DNS plugin id; the key for per-tab state and the plugins folder.
 pub const PLUGIN_ID: &str = "opencad.landsurvey";
@@ -65,6 +66,15 @@ impl BuiltinPlugin for LandSurveyPlugin {
 
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
         dispatch::handle(host, cmd)
+    }
+
+    /// AI tools for the host's automation bridge (MCP); see [`tools`].
+    fn tools(&self) -> Vec<PluginTool> {
+        tools::tools()
+    }
+
+    fn call_tool(&mut self, host: &mut dyn HostApi, name: &str, arguments: &str) -> Result<String, String> {
+        tools::call(host, name, arguments)
     }
 }
 
