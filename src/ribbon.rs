@@ -35,6 +35,19 @@ impl CadModule for LandSurveyModule {
                             extensions: vec!["csv".to_string(), "txt".to_string()],
                         },
                     }),
+                    // Same picker for files with easting before northing:
+                    // the host dispatches "LS_PNEZD PENZD <path>" (#89).
+                    RibbonItem::LargeTool(ToolDef {
+                        id: "LS_PENZD",
+                        label: "Import PENZD",
+                        icon: IconKind::Glyph("\u{2295}"), // ⊕
+                        event: ModuleEvent::PluginFileDialog {
+                            command: "LS_PNEZD PENZD".to_string(),
+                            title: "Import PENZD points (easting before northing)".to_string(),
+                            filter_name: "PENZD point file".to_string(),
+                            extensions: vec!["csv".to_string(), "txt".to_string()],
+                        },
+                    }),
                     // Native picker -> "LS_RAW <path>": reduce a data
                     // collector raw file (RW5: FieldGenius / TDS / SurvCE;
                     // Sokkia SDR), the format detected from the content.

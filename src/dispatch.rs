@@ -209,8 +209,56 @@ fn first_arg(cmd: &str) -> &str {
         .unwrap_or("")
 }
 
-/// `LS_PNEZD <path> [pnezd|penzd] [preview]` — import a point file as labeled
-/// `Point` entities, grouped onto a per-feature-code layer (`LS-PT-<CODE>`) and
+/// Arguments of `LS_PNEZD`: the path plus its optional keywords.
+#[derive(Debug, PartialEq)]
+struct PnezdArgs<'a> {
+    path: &'a str,
+    fmt: pnezd::Format,
+    preview: bool,
+    detail: bool,
+}
+
+/// Split `LS_PNEZD`'s arguments into the path and its keywords (`pnezd`,
+/// `penzd`, `preview`, `detail`, any case, any order). Keywords may come after
+/// the path, as typed on the command line, or before it, as the ribbon's file
+/// picker sends them (`LS_PNEZD PENZD <path>`, #89). The path may contain spaces.
+fn pnezd_args(rest: &str) -> PnezdArgs<'_> {
+    let mut args = PnezdArgs {
+        path: rest.trim(),
+        fmt: pnezd::Format::pnezd(),
+        preview: false,
+        detail: false,
+    };
+    let apply = |word: &str, args: &mut PnezdArgs| -> bool {
+        match word.to_ascii_lowercase().as_str() {
+            "penzd" => args.fmt = pnezd::Format::penzd(),
+            "pnezd" => args.fmt = pnezd::Format::pnezd(),
+            "preview" => args.preview = true,
+            "detail" => args.detail = true,
+            _ => return false,
+        }
+        true
+    };
+    // Leading keywords: only when something follows them, so a lone word is
+    // still read as the path.
+    while let Some(idx) = args.path.find(char::is_whitespace) {
+        if !apply(&args.path[..idx], &mut args) {
+            break;
+        }
+        args.path = args.path[idx..].trim_start();
+    }
+    // Trailing keywords.
+    while let Some(idx) = args.path.rfind(char::is_whitespace) {
+        if !apply(&args.path[idx + 1..], &mut args) {
+            break;
+        }
+        args.path = args.path[..idx].trim_end();
+    }
+    args
+}
+
+/// `LS_PNEZD [pnezd|penzd] <path> [pnezd|penzd] [detail] [preview]` — import a
+/// point file as labeled `Point` entities, grouped onto a per-feature-code layer (`LS-PT-<CODE>`) and
 /// tagged with `LANDSURVEY_POINT` XDATA (number + description). `preview` parses
 /// and reports without drawing. Delimiter (comma/tab/space) is auto-detected.
 fn import_pnezd(host: &mut dyn HostApi, cmd: &str) {
@@ -224,38 +272,7 @@ fn import_pnezd(host: &mut dyn HostApi, cmd: &str) {
         return;
     }
 
-    // Peel optional trailing keywords (column order + preview) off the tail in
-    // any order; the remainder is the path (which may contain spaces).
-    let mut path = rest;
-    let mut fmt = pnezd::Format::pnezd();
-    let mut preview = false;
-    let mut detail = false;
-    loop {
-        let trimmed = path.trim_end();
-        let Some(idx) = trimmed.rfind(char::is_whitespace) else {
-            break;
-        };
-        match trimmed[idx + 1..].to_ascii_lowercase().as_str() {
-            "penzd" => {
-                fmt = pnezd::Format::penzd();
-                path = &trimmed[..idx];
-            }
-            "pnezd" => {
-                fmt = pnezd::Format::pnezd();
-                path = &trimmed[..idx];
-            }
-            "preview" => {
-                preview = true;
-                path = &trimmed[..idx];
-            }
-            "detail" => {
-                detail = true;
-                path = &trimmed[..idx];
-            }
-            _ => break,
-        }
-    }
-    let path = path.trim();
+    let PnezdArgs { path, fmt, preview, detail } = pnezd_args(rest);
 
     let text = match read_text(path) {
         Ok(t) => t,
@@ -3967,6 +3984,64 @@ mod tests {
         }
         std::fs::write(&path, text).expect("write pnezd");
         path
+    }
+
+    /// #89: order keywords are read before the path (as the ribbon's
+    /// "Import PENZD" picker sends them) as well as after it.
+    #[test]
+    fn pnezd_args_take_keywords_on_either_side() {
+        let a = pnezd_args("PENZD /tmp/my points.csv");
+        assert_eq!(a.path, "/tmp/my points.csv");
+        assert_eq!(a.fmt, pnezd::Format::penzd());
+
+        let a = pnezd_args("/tmp/my points.csv penzd detail Preview");
+        assert_eq!(a.path, "/tmp/my points.csv");
+        assert_eq!(a.fmt, pnezd::Format::penzd());
+        assert!(a.detail && a.preview);
+
+        let a = pnezd_args("penzd preview C:\\Survey\\job 1.txt");
+        assert_eq!(a.path, "C:\\Survey\\job 1.txt");
+        assert_eq!(a.fmt, pnezd::Format::penzd());
+        assert!(a.preview && !a.detail);
+
+        // A lone word is the path, and words inside the path are left alone.
+        assert_eq!(pnezd_args("penzd").path, "penzd");
+        let a = pnezd_args("/data/penzd exports/pts.csv");
+        assert_eq!(a.path, "/data/penzd exports/pts.csv");
+        assert_eq!(a.fmt, pnezd::Format::pnezd());
+    }
+
+    /// #89: the "Import PENZD" button dispatches `LS_PNEZD PENZD <path>`, and
+    /// that reads the second column as easting.
+    #[test]
+    fn penzd_button_imports_easting_first() {
+        use ocs_plugin_api::ribbon::{CadModule, ModuleEvent, RibbonItem, ToolDef};
+        let _lock = finish_lock();
+        let src = std::env::temp_dir().join(format!("ls_penzd_btn_{}.csv", std::process::id()));
+        std::fs::write(&src, "1,1000.000,5000.000,100.00,IP\n2,1036.000,5010.000,101.25,IP\n").unwrap();
+
+        let command = crate::ribbon::LandSurveyModule
+            .ribbon_groups()
+            .iter()
+            .flat_map(|g| g.tools.iter())
+            .find_map(|t| match t {
+                RibbonItem::LargeTool(ToolDef {
+                    id: "LS_PENZD",
+                    event: ModuleEvent::PluginFileDialog { command, .. },
+                    ..
+                }) => Some(command.clone()),
+                _ => None,
+            })
+            .expect("Import PENZD button");
+        let mut host = TestHost::new();
+        assert!(dispatch_verb(&mut host, "LS_PNEZD", &format!("{command} {}", src.display())));
+        let _ = std::fs::remove_file(&src);
+
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        let points = survey_points(&host);
+        assert_eq!(points.len(), 2, "{:?}", host.log);
+        let p1 = &points.iter().find(|(_, p)| p.number == "1").unwrap().1;
+        assert_eq!((p1.easting, p1.northing), (1000.0, 5000.0));
     }
 
     /// #38: a large import goes through `add_entities` in chunks, with no
