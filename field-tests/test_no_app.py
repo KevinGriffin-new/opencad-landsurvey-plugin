@@ -147,6 +147,23 @@ def stage_package(package: Path, stage: Path) -> None:
         shutil.copy2(source, plugin / name)
     for fixture in FIXTURES.glob("*.csv"):
         shutil.copy2(fixture, stage / fixture.name)
+    # Hosts from v2026.49 load a dropped-in plugin only once plugins/
+    # plugin.lock.json approves its library's sha256; --serve cannot approve
+    # it, so the stage does, as the re-pin e2e and windows_smoke.py do.
+    approve_plugin(stage / "plugins", "opencad.landsurvey", "opencad.landsurvey-windows-x86_64.dll")
+
+
+def approve_plugin(plugins_dir: Path, plugin_id: str, library: str) -> None:
+    """Approve a staged plugin with the repo's shared .github/scripts/plugin_lock.py."""
+    import importlib.util
+
+    script = ROOT / ".github" / "scripts" / "plugin_lock.py"
+    spec = importlib.util.spec_from_file_location("plugin_lock", script)
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.approve(plugins_dir, plugin_id, library)
 
 
 def copy_and_check_fixture(stage: Path, name: str) -> Path:

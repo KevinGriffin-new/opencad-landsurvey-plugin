@@ -35,6 +35,19 @@ impl CadModule for LandSurveyModule {
                             extensions: vec!["csv".to_string(), "txt".to_string()],
                         },
                     }),
+                    // Same picker for files with easting before northing:
+                    // the host dispatches "LS_PNEZD PENZD <path>" (#89).
+                    RibbonItem::LargeTool(ToolDef {
+                        id: "LS_PENZD",
+                        label: "Import PENZD",
+                        icon: IconKind::Glyph("\u{2295}"), // ⊕
+                        event: ModuleEvent::PluginFileDialog {
+                            command: "LS_PNEZD PENZD".to_string(),
+                            title: "Import PENZD points (easting before northing)".to_string(),
+                            filter_name: "PENZD point file".to_string(),
+                            extensions: vec!["csv".to_string(), "txt".to_string()],
+                        },
+                    }),
                     // Native picker -> "LS_RAW <path>": reduce a data
                     // collector raw file (RW5: FieldGenius / TDS / SurvCE;
                     // Sokkia SDR), the format detected from the content.
@@ -111,11 +124,19 @@ impl CadModule for LandSurveyModule {
                         icon: IconKind::Glyph("\u{27F3}"), // ⟳ rotate/translate/scale
                         event: ModuleEvent::Command("LS_RTS".to_string()),
                     }),
-                    // Native picker -> "LS_HELMERT <path>": best-fit from control
-                    // pairs (append " apply" on the command line to transform).
+                    // Best-fit from drawing points: LS_HELMERT prompts for
+                    // each source point, then its target; Enter fits.
                     RibbonItem::LargeTool(ToolDef {
                         id: "LS_HELMERT",
                         label: "Helmert",
+                        icon: IconKind::Glyph("\u{2245}"), // ≅ (best-fit)
+                        event: ModuleEvent::Command("LS_HELMERT".to_string()),
+                    }),
+                    // Native picker -> "LS_HELMERT <path>": best-fit from control
+                    // pairs (append " apply" on the command line to transform).
+                    RibbonItem::LargeTool(ToolDef {
+                        id: "LS_HELMERT_FILE",
+                        label: "Helmert File",
                         icon: IconKind::Glyph("\u{2245}"), // ≅ (best-fit)
                         event: ModuleEvent::PluginFileDialog {
                             command: "LS_HELMERT".to_string(),
@@ -129,10 +150,19 @@ impl CadModule for LandSurveyModule {
             RibbonGroup {
                 title: "Surface",
                 tools: vec![
-                    // Native picker -> "LS_SURFACE <path>": build + draw a TIN.
+                    // A TIN from Land Survey points in the drawing: the
+                    // selected ones, or LS_SURFACE prompts for a selection.
                     RibbonItem::LargeTool(ToolDef {
                         id: "LS_SURFACE",
                         label: "Build Surface",
+                        icon: IconKind::Glyph("\u{25B3}"), // △ (TIN)
+                        event: ModuleEvent::Command("LS_SURFACE".to_string()),
+                    }),
+                    // Native picker -> "LS_SURFACE <path>": build + draw a TIN
+                    // from a point file or LandXML.
+                    RibbonItem::LargeTool(ToolDef {
+                        id: "LS_SURFACE_FILE",
+                        label: "Surface File",
                         icon: IconKind::Glyph("\u{25B3}"), // △ (TIN)
                         event: ModuleEvent::PluginFileDialog {
                             command: "LS_SURFACE".to_string(),

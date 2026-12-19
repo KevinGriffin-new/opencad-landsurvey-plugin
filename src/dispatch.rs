@@ -209,8 +209,56 @@ fn first_arg(cmd: &str) -> &str {
         .unwrap_or("")
 }
 
-/// `LS_PNEZD <path> [pnezd|penzd] [preview]` — import a point file as labeled
-/// `Point` entities, grouped onto a per-feature-code layer (`LS-PT-<CODE>`) and
+/// Arguments of `LS_PNEZD`: the path plus its optional keywords.
+#[derive(Debug, PartialEq)]
+struct PnezdArgs<'a> {
+    path: &'a str,
+    fmt: pnezd::Format,
+    preview: bool,
+    detail: bool,
+}
+
+/// Split `LS_PNEZD`'s arguments into the path and its keywords (`pnezd`,
+/// `penzd`, `preview`, `detail`, any case, any order). Keywords may come after
+/// the path, as typed on the command line, or before it, as the ribbon's file
+/// picker sends them (`LS_PNEZD PENZD <path>`, #89). The path may contain spaces.
+fn pnezd_args(rest: &str) -> PnezdArgs<'_> {
+    let mut args = PnezdArgs {
+        path: rest.trim(),
+        fmt: pnezd::Format::pnezd(),
+        preview: false,
+        detail: false,
+    };
+    let apply = |word: &str, args: &mut PnezdArgs| -> bool {
+        match word.to_ascii_lowercase().as_str() {
+            "penzd" => args.fmt = pnezd::Format::penzd(),
+            "pnezd" => args.fmt = pnezd::Format::pnezd(),
+            "preview" => args.preview = true,
+            "detail" => args.detail = true,
+            _ => return false,
+        }
+        true
+    };
+    // Leading keywords: only when something follows them, so a lone word is
+    // still read as the path.
+    while let Some(idx) = args.path.find(char::is_whitespace) {
+        if !apply(&args.path[..idx], &mut args) {
+            break;
+        }
+        args.path = args.path[idx..].trim_start();
+    }
+    // Trailing keywords.
+    while let Some(idx) = args.path.rfind(char::is_whitespace) {
+        if !apply(&args.path[idx + 1..], &mut args) {
+            break;
+        }
+        args.path = args.path[..idx].trim_end();
+    }
+    args
+}
+
+/// `LS_PNEZD [pnezd|penzd] <path> [pnezd|penzd] [detail] [preview]` — import a
+/// point file as labeled `Point` entities, grouped onto a per-feature-code layer (`LS-PT-<CODE>`) and
 /// tagged with `LANDSURVEY_POINT` XDATA (number + description). `preview` parses
 /// and reports without drawing. Delimiter (comma/tab/space) is auto-detected.
 fn import_pnezd(host: &mut dyn HostApi, cmd: &str) {
@@ -224,38 +272,7 @@ fn import_pnezd(host: &mut dyn HostApi, cmd: &str) {
         return;
     }
 
-    // Peel optional trailing keywords (column order + preview) off the tail in
-    // any order; the remainder is the path (which may contain spaces).
-    let mut path = rest;
-    let mut fmt = pnezd::Format::pnezd();
-    let mut preview = false;
-    let mut detail = false;
-    loop {
-        let trimmed = path.trim_end();
-        let Some(idx) = trimmed.rfind(char::is_whitespace) else {
-            break;
-        };
-        match trimmed[idx + 1..].to_ascii_lowercase().as_str() {
-            "penzd" => {
-                fmt = pnezd::Format::penzd();
-                path = &trimmed[..idx];
-            }
-            "pnezd" => {
-                fmt = pnezd::Format::pnezd();
-                path = &trimmed[..idx];
-            }
-            "preview" => {
-                preview = true;
-                path = &trimmed[..idx];
-            }
-            "detail" => {
-                detail = true;
-                path = &trimmed[..idx];
-            }
-            _ => break,
-        }
-    }
-    let path = path.trim();
+    let PnezdArgs { path, fmt, preview, detail } = pnezd_args(rest);
 
     let text = match read_text(path) {
         Ok(t) => t,
@@ -577,7 +594,7 @@ fn point_label_cmd(host: &mut dyn HostApi, cmd: &str) {
 
 /// The Land Survey points in the drawing (entities tagged `LANDSURVEY_POINT`),
 /// with their handles, in handle order.
-fn survey_points(host: &dyn HostApi) -> Vec<(codec::Handle, pnezd::PnezdPoint)> {
+pub(crate) fn survey_points(host: &dyn HostApi) -> Vec<(codec::Handle, pnezd::PnezdPoint)> {
     let mut points: Vec<(codec::Handle, pnezd::PnezdPoint)> = Vec::new();
     for e in host.document().entities() {
         if let (EntityType::Point(p), Some((number, description))) = (e, named_tag(e, XDATA_POINT)) {
@@ -621,7 +638,7 @@ fn resolve_point<'a>(
 }
 
 /// The first point named `number` (exact match after trimming).
-fn point_by_number<'a>(
+pub(crate) fn point_by_number<'a>(
     points: &'a [(codec::Handle, pnezd::PnezdPoint)],
     number: &str,
 ) -> Option<&'a pnezd::PnezdPoint> {
@@ -631,7 +648,7 @@ fn point_by_number<'a>(
 
 /// The selected entities as survey points (labels resolved to their points),
 /// in selection order, each point once.
-fn selected_points(host: &dyn HostApi) -> Vec<pnezd::PnezdPoint> {
+pub(crate) fn selected_points(host: &dyn HostApi) -> Vec<pnezd::PnezdPoint> {
     let selection = host.selection();
     if selection.is_empty() {
         return Vec::new();
@@ -1116,38 +1133,227 @@ fn write_anim_file(host: &mut dyn HostApi, op: &str, svg: &str) {
     }
 }
 
-/// `LS_SURFACE <points.csv>` — build a TIN from a PNEZD file and draw its
-/// triangulation as `Line` entities on layer `LS-TIN-<NAME>` (tagged with
-/// `LANDSURVEY_SURFACE` XDATA). Reports point/triangle counts and plan area.
-/// Wired to the ribbon via a native file picker.
+const SURFACE_USAGE: &str = "Usage: LS_SURFACE [name=<NAME>]  (a TIN from the selected Land Survey \
+                             points, or select them) | LS_SURFACE <points.csv|surface.xml> [name=<NAME>]";
+
+/// The name a surface built from drawing points gets without `name=`.
+const DEFAULT_SURFACE_NAME: &str = "POINTS";
+
+/// `LS_SURFACE [<file>] [name=<NAME>]` — build a TIN and draw its triangulation
+/// as `Line` entities on layer `LS-TIN-<NAME>` (tagged with `LANDSURVEY_SURFACE`
+/// XDATA). Reports point/triangle counts and plan area.
+///
+/// With a PNEZD or LandXML file it builds from the file (named after it). With
+/// no file it builds from Land Survey points in the drawing (#89): the selected
+/// ones, or, with none selected, the ones the user selects next (Enter builds).
+/// Rebuilding a surface of the same name replaces its TIN edges.
 fn build_surface(host: &mut dyn HostApi, cmd: &str) {
-    let arg = first_arg(cmd);
-    if arg.is_empty() {
-        host.push_info("Usage: LS_SURFACE <points.csv>  (PNEZD point file)");
+    let mut rest = first_arg(cmd);
+    let mut name: Option<String> = None;
+    let mut picked = false;
+    loop {
+        let (head, word) = match rest.rfind(char::is_whitespace) {
+            Some(i) => (rest[..i].trim_end(), &rest[i + 1..]),
+            None => ("", rest),
+        };
+        let lower = word.to_ascii_lowercase();
+        if let Some(n) = lower.strip_prefix("name=").filter(|n| !n.is_empty()) {
+            name = Some(n.to_ascii_uppercase());
+        } else if lower == "picked" {
+            picked = true;
+        } else {
+            break;
+        }
+        rest = head;
+        if rest.is_empty() {
+            break;
+        }
+    }
+    let path = rest.trim_matches('"');
+
+    if path.is_empty() {
+        surface_from_drawing(host, name.unwrap_or_else(|| DEFAULT_SURFACE_NAME.to_string()), picked);
         return;
     }
-    let surf = match read_surface(host, arg) {
+    let surf = match read_surface(host, path) {
         Some(s) => s,
         None => return,
     };
-    let name = layer_stem(arg);
-    let layer = format!("LS-TIN-{name}");
+    let name = name.unwrap_or_else(|| layer_stem(path));
+    store_and_draw_surface(host, surf, &name);
+}
 
+/// `LS_SURFACE` without a file: a TIN from Land Survey points in the drawing —
+/// those gathered by [`SurfacePick`] (`picked`), else the selected ones, else
+/// start [`SurfacePick`] so the user selects them.
+fn surface_from_drawing(host: &mut dyn HostApi, name: String, picked: bool) {
+    let points = if picked {
+        crate::state::state().picked_points.take().unwrap_or_default()
+    } else {
+        let selected = selected_points(host);
+        if selected.is_empty() {
+            let all = survey_points(host);
+            if all.len() < 3 {
+                host.push_info(&format!(
+                    "LS_SURFACE: {} Land Survey point(s) in the drawing; a surface needs at least 3. \
+                     {SURFACE_USAGE}",
+                    all.len()
+                ));
+                return;
+            }
+            let labels = label_numbers(host);
+            host.start_interactive(Box::new(SurfacePick::new(all, labels, name)));
+            return;
+        }
+        selected
+    };
+    if let Err(e) = surface_from_points(host, &points, &name) {
+        host.push_error(&format!("LS_SURFACE: {e}"));
+    }
+}
+
+/// Build, draw and keep a TIN named `name` from survey points.
+pub(crate) fn surface_from_points(
+    host: &mut dyn HostApi,
+    points: &[pnezd::PnezdPoint],
+    name: &str,
+) -> Result<SurfaceStats, String> {
+    if points.len() < 3 {
+        return Err(format!("{} Land Survey point(s) chosen; a surface needs at least 3.", points.len()));
+    }
+    let nodes: Vec<[f64; 3]> = points.iter().map(|p| [p.easting, p.northing, p.elevation]).collect();
+    let surf = Surface::from_points(&nodes);
+    if surf.triangles.is_empty() {
+        return Err("the chosen points are all in a line; no triangles to build.".to_string());
+    }
+    Ok(store_and_draw_surface(host, surf, name))
+}
+
+/// What [`store_and_draw_surface`] built.
+#[derive(Debug)]
+pub(crate) struct SurfaceStats {
+    pub name: String,
+    pub layer: String,
+    pub points: usize,
+    pub triangles: usize,
+    pub edges: usize,
+    /// TIN edges of an earlier surface of the same name that were removed.
+    pub replaced_edges: usize,
+    pub plan_area: f64,
+}
+
+/// Draw `surf` as TIN edges on `LS-TIN-<name>`, replacing the edges of an
+/// earlier surface of the same name, and keep it for LS_VOLUME / LS_DATUM /
+/// LS_CONTOURS.
+fn store_and_draw_surface(host: &mut dyn HostApi, surf: Surface, name: &str) -> SurfaceStats {
+    let layer = format!("LS-TIN-{name}");
     host.push_undo("LS_SURFACE");
-    let edges = draw_tin(host, &surf, &layer, &name);
+    let old: Vec<codec::Handle> = host
+        .document()
+        .entities()
+        .filter(|e| matches!(e, EntityType::Line(_)))
+        .filter(|e| matches!(surface_tag(e), Some((n, "TIN")) if n.eq_ignore_ascii_case(name)))
+        .map(|e| e.common().handle)
+        .collect();
+    let removed = old.iter().filter(|&&h| host.remove_entity(h)).count();
+    let edges = draw_tin(host, &surf, &layer, name);
     host.bump_geometry();
     host.set_dirty();
 
     let (npts, ntri, area) = (surf.nodes.len(), surf.triangles.len(), surf.area_2d());
     // Retain the surface so LS_VOLUME / LS_DATUM can use it by name later.
-    {
-        let mut st = crate::state::state();
-        st.put_surface(&name, surf);
-    }
+    crate::state::state().put_surface(name, surf);
+    let replaced = if removed > 0 { format!(" (replaced {removed} old edges)") } else { String::new() };
     host.push_output(&format!(
         "LS_SURFACE: stored \"{name}\" — {npts} pts, {ntri} triangles, {edges} TIN edges on \
-         layer {layer}; plan area {area:.3}. (Use it in LS_VOLUME / LS_DATUM by name.)"
+         layer {layer}{replaced}; plan area {area:.3}. (Use it in LS_VOLUME / LS_DATUM by name.)"
     ));
+    SurfaceStats {
+        name: name.to_string(),
+        layer,
+        points: npts,
+        triangles: ntri,
+        edges,
+        replaced_edges: removed,
+        plan_area: area,
+    }
+}
+
+/// Interactive `LS_SURFACE`: gather a selection of Land Survey points (click
+/// or window; a label stands for its point), then Enter builds the surface by
+/// dispatching `LS_SURFACE name=<NAME> picked` with the points left in plugin
+/// state. The points are snapshotted when the command starts: the callbacks
+/// get no host access to read the drawing.
+struct SurfacePick {
+    points: Vec<(codec::Handle, pnezd::PnezdPoint)>,
+    labels: std::collections::HashMap<codec::Handle, String>,
+    name: String,
+    chosen: Vec<pnezd::PnezdPoint>,
+    message: Option<String>,
+}
+
+impl SurfacePick {
+    fn new(
+        points: Vec<(codec::Handle, pnezd::PnezdPoint)>,
+        labels: std::collections::HashMap<codec::Handle, String>,
+        name: String,
+    ) -> Self {
+        SurfacePick { points, labels, name, chosen: Vec::new(), message: None }
+    }
+}
+
+impl ocs_plugin_api::host::InteractiveCommand for SurfacePick {
+    fn prompt(&self) -> String {
+        let next = if self.chosen.is_empty() {
+            format!("LS_SURFACE: select the points for surface {} (click or window), Enter to build", self.name)
+        } else {
+            format!(
+                "LS_SURFACE: {} point(s) for surface {}; select more, or Enter to build",
+                self.chosen.len(),
+                self.name
+            )
+        };
+        match &self.message {
+            Some(m) => format!("{m}  |  {next}"),
+            None => next,
+        }
+    }
+
+    fn on_point(&mut self, _pt: [f64; 3]) -> ocs_plugin_api::host::CommandStep {
+        ocs_plugin_api::host::CommandStep::NeedPoint
+    }
+
+    fn is_selection_gathering(&self) -> bool {
+        true
+    }
+
+    fn accepts_drag_selection(&self) -> bool {
+        true
+    }
+
+    fn on_selection_complete(&mut self, handles: Vec<codec::Handle>) -> ocs_plugin_api::host::CommandStep {
+        // `handles` is the whole current selection, so rebuild from it.
+        self.chosen.clear();
+        for h in handles {
+            if let Some(p) = resolve_point(&self.points, &self.labels, h) {
+                if !self.chosen.iter().any(|q| q.number == p.number) {
+                    self.chosen.push(p.clone());
+                }
+            }
+        }
+        self.message = None;
+        ocs_plugin_api::host::CommandStep::NeedPoint
+    }
+
+    fn on_enter(&mut self) -> ocs_plugin_api::host::CommandStep {
+        use ocs_plugin_api::host::CommandStep;
+        if self.chosen.len() < 3 {
+            self.message = Some(format!("{} point(s) selected; a surface needs at least 3", self.chosen.len()));
+            return CommandStep::NeedPoint;
+        }
+        crate::state::state().picked_points = Some(std::mem::take(&mut self.chosen));
+        CommandStep::Dispatch(format!("LS_SURFACE name={} picked", self.name))
+    }
 }
 
 /// LandXML content kinds, for the `LS_LANDXML` / `LS_LANDXMLOUT` filters.
@@ -2430,68 +2636,129 @@ fn rts(host: &mut dyn HostApi, cmd: &str) {
     ));
 }
 
-/// `LS_HELMERT <pairs_file> [apply]` — least-squares 2-D conformal (Helmert)
-/// fit from control pairs (`srcN, srcE, dstN, dstE` per line). Reports the
-/// transform + per-pair residuals + RMS. With a trailing `apply`, transforms
-/// every entity in the drawing by the fitted transform.
-fn helmert(host: &mut dyn HostApi, cmd: &str) {
-    let rest = cmd
-        .splitn(2, char::is_whitespace)
-        .nth(1)
-        .map(str::trim)
-        .unwrap_or("");
-    if rest.is_empty() {
-        host.push_info(
-            "Usage: LS_HELMERT <pairs_file> [apply|stages|anim|teach]  (lines: srcN, srcE, dstN, \
-             dstE; 'stages' draws the steps, 'apply' transforms the drawing, 'anim'/'teach' export \
-             an animated SVG explainer)",
-        );
-        return;
-    }
-    // A trailing mode keyword (path may contain spaces, so strip from the end).
-    let lower = rest.to_ascii_lowercase();
-    let (path, apply, stages, anim, teach) = if lower.ends_with(" apply") {
-        (rest[..rest.len() - 6].trim(), true, false, false, false)
-    } else if lower.ends_with(" stages") {
-        (rest[..rest.len() - 7].trim(), false, true, false, false)
-    } else if lower.ends_with(" teach") {
-        (rest[..rest.len() - 6].trim(), false, false, true, true)
-    } else if lower.ends_with(" anim") {
-        (rest[..rest.len() - 5].trim(), false, false, true, false)
-    } else {
-        (rest, false, false, false, false)
-    };
+const HELMERT_USAGE: &str = "Usage: LS_HELMERT [<src>=<dst> ...] [apply|stages|anim|teach]  (pairs of \
+                             Land Survey point numbers, e.g. 1=101 2=102; none: pick each source point \
+                             then its target) | LS_HELMERT <pairs_file> [mode]  (lines: srcN, srcE, dstN, \
+                             dstE). 'stages' draws the steps, 'apply' transforms the drawing, \
+                             'anim'/'teach' export an animated SVG explainer";
 
-    let text = match read_text(path) {
-        Ok(t) => t,
-        Err(e) => {
-            host.push_error(&format!("LS_HELMERT: cannot read \"{path}\": {e}"));
-            return;
-        }
+/// `LS_HELMERT [pairs] [apply|stages|anim|teach]` — least-squares 2-D
+/// conformal (Helmert) fit from control pairs. Reports the transform, per-pair
+/// residuals and RMS. The pairs come from Land Survey points in the drawing
+/// (#89) — typed as `<src>=<dst>` point numbers, or, with none given, picked
+/// source then target — or from a file of `srcN, srcE, dstN, dstE` lines.
+///
+/// `apply` transforms every entity in the drawing by the fit; with pairs from
+/// the drawing, the target points and their labels stay where they are.
+fn helmert(host: &mut dyn HostApi, cmd: &str) {
+    let rest = first_arg(cmd);
+    // A trailing mode keyword (a path may contain spaces, so strip from the end).
+    let (body, mode) = match rest.rfind(char::is_whitespace).map(|i| (&rest[..i], &rest[i + 1..])) {
+        Some((head, word)) if is_helmert_mode(word) => (head.trim(), word.to_ascii_lowercase()),
+        _ if is_helmert_mode(rest) => ("", rest.to_ascii_lowercase()),
+        _ => (rest, String::new()),
     };
-    let pairs = match transform::parse_control_pairs(&text) {
-        Ok(p) => p,
-        Err(e) => {
-            host.push_error(&format!("LS_HELMERT: \"{path}\": {e}"));
+    // Control pairs `((srcE, srcN), (dstE, dstN))`, with each pair's point
+    // numbers when they come from the drawing.
+    let (pairs, numbers): ControlPairs =
+        if body.eq_ignore_ascii_case("picked") {
+            let picked = crate::state::state().picked_pairs.take().unwrap_or_default();
+            point_pairs(&picked)
+        } else if body.is_empty() {
+            let points = survey_points(host);
+            if points.len() < 2 {
+                host.push_info(&format!(
+                    "LS_HELMERT: {} Land Survey point(s) in the drawing to pick from. {HELMERT_USAGE}",
+                    points.len()
+                ));
+                return;
+            }
+            let labels = label_numbers(host);
+            let tolerance = label_height(&points.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+            host.start_interactive(Box::new(HelmertPick::new(points, labels, tolerance, mode)));
             return;
-        }
-    };
-    if pairs.len() < 2 {
-        host.push_error(&format!(
-            "LS_HELMERT: \"{path}\" has {} control pair(s); need at least 2.",
-            pairs.len()
-        ));
-        return;
+        } else if !std::path::Path::new(body).exists() && body.split_whitespace().all(|t| t.contains('=')) {
+            let points = survey_points(host);
+            let mut picked = Vec::new();
+            for tok in body.split_whitespace() {
+                let (src, dst) = tok.split_once('=').unwrap_or((tok, ""));
+                let mut find = |number: &str| match point_by_number(&points, number) {
+                    Some(p) => Some(p.clone()),
+                    None => {
+                        host.push_error(&format!(
+                            "LS_HELMERT: no Land Survey point numbered \"{number}\" in the drawing \
+                             (pair \"{tok}\"). {HELMERT_USAGE}"
+                        ));
+                        None
+                    }
+                };
+                let (Some(s), Some(d)) = (find(src), find(dst)) else { return };
+                if s.number == d.number {
+                    host.push_error(&format!("LS_HELMERT: pair \"{tok}\" maps a point onto itself."));
+                    return;
+                }
+                picked.push((s, d));
+            }
+            point_pairs(&picked)
+        } else {
+            let text = match read_text(body) {
+                Ok(t) => t,
+                Err(e) => {
+                    host.push_error(&format!("LS_HELMERT: cannot read \"{body}\": {e}. {HELMERT_USAGE}"));
+                    return;
+                }
+            };
+            match transform::parse_control_pairs(&text) {
+                Ok(p) => (p, Vec::new()),
+                Err(e) => {
+                    host.push_error(&format!("LS_HELMERT: \"{body}\": {e}"));
+                    return;
+                }
+            }
+        };
+    if let Err(e) = helmert_fit(host, &pairs, &numbers, &mode) {
+        host.push_error(&format!("LS_HELMERT: {e}"));
     }
-    let steps = match transform::helmert_fit_explained(&pairs) {
-        Ok(s) => s,
-        Err(e) => {
-            host.push_error(&format!("LS_HELMERT: {e}"));
-            return;
-        }
-    };
+}
+
+/// What [`helmert_fit`] found and did.
+#[derive(Debug)]
+pub(crate) struct HelmertOutcome {
+    pub scale: f64,
+    /// Counter-clockwise, degrees.
+    pub rotation_deg: f64,
+    /// `(E, N)` translation.
+    pub translation: (f64, f64),
+    pub rms: f64,
+    pub max_residual: f64,
+    pub residuals: Vec<f64>,
+    /// Entities moved by `apply`, when applied.
+    pub applied: Option<usize>,
+    /// Target points (with their labels) `apply` left in place.
+    pub kept_targets: usize,
+    /// Entities drawn by `stages`, when drawn.
+    pub stage_entities: Option<usize>,
+}
+
+/// Fit a Helmert transform to `pairs`, report it, and carry out `mode`
+/// (`apply`, `stages`, `anim`, `teach` or empty). `numbers` holds each pair's
+/// source and target point numbers when the pairs come from the drawing.
+pub(crate) fn helmert_fit(
+    host: &mut dyn HostApi,
+    pairs: &[ControlPair],
+    numbers: &[(String, String)],
+    mode: &str,
+) -> Result<HelmertOutcome, String> {
+    let apply = mode == "apply";
+    let stages = mode == "stages";
+    let teach = mode == "teach";
+    let anim = teach || mode == "anim";
+    if pairs.len() < 2 {
+        return Err(format!("{} control pair(s); need at least 2.", pairs.len()));
+    }
+    let steps = transform::helmert_fit_explained(pairs).map_err(|e| e.to_string())?;
     let t = steps.transform;
-    let (res, rms) = transform::fit_residuals(&t, &pairs);
+    let (res, rms) = transform::fit_residuals(&t, pairs);
     let max = res.iter().cloned().fold(0.0_f64, f64::max);
 
     // The fit, as 7 explicit steps.
@@ -2516,12 +2783,27 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
         rms, max, pairs.len()
     ));
     for (i, r) in res.iter().enumerate().take(12) {
-        host.push_output(&format!("            pair {:>2}: {:.5}", i + 1, r));
+        match numbers.get(i) {
+            Some((src, dst)) => host.push_output(&format!("            pair {:>2} ({src} \u{2192} {dst}): {:.5}", i + 1, r)),
+            None => host.push_output(&format!("            pair {:>2}: {:.5}", i + 1, r)),
+        }
     }
 
+    let mut outcome = HelmertOutcome {
+        scale: t.scale(),
+        rotation_deg: t.rotation_deg(),
+        translation: (t.c, t.d),
+        rms,
+        max_residual: max,
+        residuals: res.clone(),
+        applied: None,
+        kept_targets: 0,
+        stage_entities: None,
+    };
     if stages {
         host.push_undo("LS_HELMERT stages");
-        let n = draw_helmert_stages(host, &steps, &pairs, max);
+        let n = draw_helmert_stages(host, &steps, pairs, max);
+        outcome.stage_entities = Some(n);
         host.bump_geometry();
         host.set_dirty();
         host.push_output(&format!(
@@ -2530,7 +2812,7 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
     }
 
     if anim {
-        match viz::helmert_anim_svg(&pairs, teach) {
+        match viz::helmert_anim_svg(pairs, teach) {
             Ok(svg) => write_anim_file(host, "helmert", &svg),
             Err(e) => host.push_error(&format!("LS_HELMERT: {e}")),
         }
@@ -2541,7 +2823,27 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
         let rot = t.rotation_deg().to_radians();
         host.push_undo("LS_HELMERT apply");
         // Same snapshot + update_entity pattern as LS_RTS (OCS #250).
-        let snapshot: Vec<EntityType> = host.document().entities().cloned().collect();
+        // Pairs from the drawing: the targets are the control, so they and
+        // their labels stay put.
+        let targets: std::collections::HashSet<&str> = numbers.iter().map(|(_, d)| d.as_str()).collect();
+        let fixed: std::collections::HashSet<codec::Handle> = if targets.is_empty() {
+            Default::default()
+        } else {
+            let points = survey_points(host);
+            let labels = label_numbers(host);
+            points
+                .iter()
+                .filter(|(_, p)| targets.contains(p.number.as_str()))
+                .map(|(h, _)| *h)
+                .chain(labels.iter().filter(|(_, n)| targets.contains(n.as_str())).map(|(h, _)| *h))
+                .collect()
+        };
+        let snapshot: Vec<EntityType> = host
+            .document()
+            .entities()
+            .filter(|e| !fixed.contains(&e.common().handle))
+            .cloned()
+            .collect();
         let mut count = 0usize;
         for mut ent in snapshot {
             let e = ent.as_entity_mut();
@@ -2555,22 +2857,165 @@ fn helmert(host: &mut dyn HostApi, cmd: &str) {
         }
         host.bump_geometry();
         host.set_dirty();
-        host.push_output(&format!("LS_HELMERT: applied fit to {count} entit{}.", if count == 1 { "y" } else { "ies" }));
+        let kept = if fixed.is_empty() {
+            String::new()
+        } else {
+            format!("; {} target point(s) and their labels left in place", targets.len())
+        };
+        host.push_output(&format!(
+            "LS_HELMERT: applied fit to {count} entit{}{kept}.",
+            if count == 1 { "y" } else { "ies" }
+        ));
+        outcome.applied = Some(count);
+        outcome.kept_targets = if fixed.is_empty() { 0 } else { targets.len() };
+    }
+    Ok(outcome)
+}
+
+/// Control pairs `((srcE, srcN), (dstE, dstN))`, with each pair's source and
+/// target point numbers when they come from the drawing (empty from a file).
+type ControlPairs = (Vec<ControlPair>, Vec<(String, String)>);
+
+/// One control pair `((srcE, srcN), (dstE, dstN))`.
+pub(crate) type ControlPair = ((f64, f64), (f64, f64));
+
+/// An `LS_HELMERT` mode keyword.
+fn is_helmert_mode(word: &str) -> bool {
+    ["apply", "stages", "anim", "teach"].iter().any(|m| word.eq_ignore_ascii_case(m))
+}
+
+/// Source → target survey points as control pairs `((srcE, srcN), (dstE,
+/// dstN))`, with each pair's point numbers.
+fn point_pairs(
+    picked: &[(pnezd::PnezdPoint, pnezd::PnezdPoint)],
+) -> ControlPairs {
+    picked
+        .iter()
+        .map(|(s, d)| {
+            (((s.easting, s.northing), (d.easting, d.northing)), (s.number.clone(), d.number.clone()))
+        })
+        .unzip()
+}
+
+/// Interactive `LS_HELMERT`: pick a source point (its × or its label), then
+/// the target it should land on, and repeat; Enter, with at least two pairs,
+/// dispatches `LS_HELMERT picked [mode]` with the pairs left in plugin state.
+/// The points are snapshotted when the command starts: the callbacks get no
+/// host access to read the drawing.
+struct HelmertPick {
+    points: Vec<(codec::Handle, pnezd::PnezdPoint)>,
+    labels: std::collections::HashMap<codec::Handle, String>,
+    /// A free click within this distance of a point picks that point.
+    tolerance: f64,
+    /// The mode keyword to pass on (`apply`, `stages`, ...), or empty.
+    mode: String,
+    source: Option<pnezd::PnezdPoint>,
+    pairs: Vec<(pnezd::PnezdPoint, pnezd::PnezdPoint)>,
+    message: Option<String>,
+}
+
+impl HelmertPick {
+    fn new(
+        points: Vec<(codec::Handle, pnezd::PnezdPoint)>,
+        labels: std::collections::HashMap<codec::Handle, String>,
+        tolerance: f64,
+        mode: String,
+    ) -> Self {
+        HelmertPick { points, labels, tolerance, mode, source: None, pairs: Vec::new(), message: None }
+    }
+
+    /// The point nearest a clicked location, if within the tolerance.
+    fn nearest(&self, pt: [f64; 3]) -> Option<pnezd::PnezdPoint> {
+        self.points
+            .iter()
+            .map(|(_, p)| (p, (p.easting - pt[0]).hypot(p.northing - pt[1])))
+            .filter(|(_, d)| *d <= self.tolerance)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(p, _)| p.clone())
+    }
+
+    fn take(&mut self, picked: Option<pnezd::PnezdPoint>) -> ocs_plugin_api::host::CommandStep {
+        let Some(p) = picked else {
+            self.message = Some("not a Land Survey point or label".to_string());
+            return ocs_plugin_api::host::CommandStep::NeedPoint;
+        };
+        match self.source.take() {
+            None => {
+                self.message = None;
+                self.source = Some(p);
+            }
+            Some(src) if src.number == p.number => {
+                self.message = Some(format!("{} is the source; pick a different target", p.number));
+                self.source = Some(src);
+            }
+            Some(src) => {
+                self.message = Some(format!("pair {}: {} \u{2192} {}", self.pairs.len() + 1, src.number, p.number));
+                self.pairs.push((src, p));
+            }
+        }
+        ocs_plugin_api::host::CommandStep::NeedPoint
     }
 }
 
-/// `LS_RESECT <shots.csv>` — free-station resection. Solves the occupied
+impl ocs_plugin_api::host::InteractiveCommand for HelmertPick {
+    fn prompt(&self) -> String {
+        let next = match &self.source {
+            Some(src) => format!("LS_HELMERT: pick the target point for {}", src.number),
+            None if self.pairs.len() >= 2 => format!(
+                "LS_HELMERT: pick source point {} (the point to move), or Enter to fit {} pairs",
+                self.pairs.len() + 1,
+                self.pairs.len()
+            ),
+            None => format!("LS_HELMERT: pick source point {} (the point to move)", self.pairs.len() + 1),
+        };
+        match &self.message {
+            Some(m) => format!("{m}  |  {next}"),
+            None => next,
+        }
+    }
+
+    fn on_point(&mut self, pt: [f64; 3]) -> ocs_plugin_api::host::CommandStep {
+        let picked = self.nearest(pt);
+        self.take(picked)
+    }
+
+    fn on_enter(&mut self) -> ocs_plugin_api::host::CommandStep {
+        use ocs_plugin_api::host::CommandStep;
+        if self.pairs.len() < 2 {
+            self.message = Some(format!("{} pair(s) picked; the fit needs at least 2", self.pairs.len()));
+            return CommandStep::NeedPoint;
+        }
+        crate::state::state().picked_pairs = Some(std::mem::take(&mut self.pairs));
+        CommandStep::Dispatch(format!("LS_HELMERT picked {}", self.mode).trim_end().to_string())
+    }
+
+    fn needs_object_pick(&self) -> bool {
+        true
+    }
+
+    fn on_object_pick(&mut self, handle: codec::Handle, pt: [f64; 3]) -> ocs_plugin_api::host::CommandStep {
+        let picked = resolve_point(&self.points, &self.labels, handle).cloned().or_else(|| self.nearest(pt));
+        self.take(picked)
+    }
+}
+
+const RESECT_USAGE: &str = "Usage: LS_RESECT <point>,<direction>[,<distance>] ... [anim]  (shots to \
+                            Land Survey points in the drawing, direction in decimal degrees, e.g. \
+                            LS_RESECT 101,45.5,120.3 102,130.25,98.1) | LS_RESECT <shots.csv> [anim]  \
+                            (lines: knownN, knownE, direction_deg, distance, name). No distance = \
+                            angle-only; 'anim' exports an animated-SVG explainer";
+
+/// `LS_RESECT <shots> [anim]` — free-station resection. Solves the occupied
 /// (unknown) point from shots to known control: combined (direction + distance,
 /// least-squares similarity) when ≥2 shots carry distances, else angle-only
 /// three-point (Tienstra). Draws the station, a ray to each known point, and a
-/// label. CSV lines: `knownN, knownE, direction_deg[, distance][, name]`.
+/// label. The shots are typed as `<point>,<direction>[,<distance>]` to Land
+/// Survey points in the drawing (#89), or read from a CSV of
+/// `knownN, knownE, direction_deg[, distance][, name]` lines.
 fn resect(host: &mut dyn HostApi, cmd: &str) {
     let rest = first_arg(cmd);
     if rest.is_empty() {
-        host.push_info(
-            "Usage: LS_RESECT <shots.csv> [anim]  (lines: knownN, knownE, direction_deg, distance, \
-             name; blank distance = angle-only; 'anim' exports an animated-SVG explainer)",
-        );
+        host.push_info(RESECT_USAGE);
         return;
     }
     // A trailing `anim` keyword exports the explainer (path may contain spaces).
@@ -2579,32 +3024,71 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
     } else {
         (rest, false)
     };
-    let text = match read_text(arg) {
-        Ok(t) => t,
-        Err(e) => {
-            host.push_error(&format!("LS_RESECT: cannot read \"{arg}\": {e}"));
-            return;
+    let typed = !std::path::Path::new(arg).exists() && arg.split_whitespace().all(|t| t.contains(','));
+    let (shots, source) = if typed {
+        match typed_resection_shots(&survey_points(host), arg) {
+            Ok(shots) => (shots, "the typed shots".to_string()),
+            Err(e) => {
+                host.push_error(&format!("LS_RESECT: {e}. {RESECT_USAGE}"));
+                return;
+            }
         }
+    } else {
+        let text = match read_text(arg) {
+            Ok(t) => t,
+            Err(e) => {
+                host.push_error(&format!("LS_RESECT: cannot read \"{arg}\": {e}. {RESECT_USAGE}"));
+                return;
+            }
+        };
+        (resection::parse_resection_shots(&text), format!("\"{arg}\""))
     };
-    let shots = resection::parse_resection_shots(&text);
     if shots.len() < 2 {
         host.push_error(&format!(
-            "LS_RESECT: \"{arg}\" has {} usable shot(s); need at least 2.",
+            "LS_RESECT: {source} {} {} usable shot(s); need at least 2.",
+            if typed { "give" } else { "has" },
             shots.len()
         ));
         return;
     }
+    if let Err(e) = resect_solve(host, &shots, want_anim) {
+        host.push_error(&format!("LS_RESECT: {e}"));
+    }
+}
+
+/// What [`resect_solve`] found.
+#[derive(Debug)]
+pub(crate) struct ResectOutcome {
+    /// `(E, N)` of the occupied station.
+    pub station: (f64, f64),
+    /// `combined` or `three_point`.
+    pub method: &'static str,
+    /// Grid azimuth = reading + orientation.
+    pub orientation_deg: f64,
+    pub scale: Option<f64>,
+    pub rms: Option<f64>,
+    /// Per-shot residuals (combined only), by point name.
+    pub residuals: Vec<(String, f64)>,
+    pub amplification: Option<f64>,
+    pub warning: Option<String>,
+    pub drawn_rays: usize,
+}
+
+/// Solve the station from `shots`, report it, and draw it: combined
+/// (direction + distance) with ≥2 distances, else angle-only three-point.
+pub(crate) fn resect_solve(
+    host: &mut dyn HostApi,
+    shots: &[resection::ResectionShot],
+    want_anim: bool,
+) -> Result<ResectOutcome, String> {
+    if shots.len() < 2 {
+        return Err(format!("{} usable shot(s); need at least 2.", shots.len()));
+    }
     let with_dist = shots.iter().filter(|s| s.distance.is_some()).count();
 
     // Solve: combined (≥2 distances) else angle-only three-point (exactly 3).
-    let (station, caption): ((f64, f64), String) = if with_dist >= 2 {
-        let r = match resection::resection_combined(&shots) {
-            Ok(r) => r,
-            Err(e) => {
-                host.push_error(&format!("LS_RESECT: {e}"));
-                return;
-            }
-        };
+    let (station, caption, mut outcome): ((f64, f64), String, ResectOutcome) = if with_dist >= 2 {
+        let r = resection::resection_combined(shots).map_err(|e| e.to_string())?;
         host.push_output("LS_RESECT — combined (direction + distance, least-squares):");
         host.push_output(&format!("  station (E,N) : {:.4}, {:.4}", r.station.0, r.station.1));
         host.push_output(&format!(
@@ -2628,15 +3112,20 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
             "combined resection \u{b7} orient {:.3}\u{b0} \u{b7} scale {:.5} \u{b7} RMS {:.4}",
             r.orientation_deg, r.scale, r.rms
         );
-        (r.station, cap)
-    } else if shots.len() == 3 && with_dist == 0 {
-        let r = match resection::resection_three_point_shots(&shots) {
-            Ok(r) => r,
-            Err(e) => {
-                host.push_error(&format!("LS_RESECT: {e}"));
-                return;
-            }
+        let outcome = ResectOutcome {
+            station: r.station,
+            method: "combined",
+            orientation_deg: r.orientation_deg,
+            scale: Some(r.scale),
+            rms: Some(r.rms),
+            residuals: r.residuals.clone(),
+            amplification: None,
+            warning: r.scale_blunder(1e-3).then(|| "scale strays from 1.0 (distance/EDM blunder?)".to_string()),
+            drawn_rays: 0,
         };
+        (r.station, cap, outcome)
+    } else if shots.len() == 3 && with_dist == 0 {
+        let r = resection::resection_three_point_shots(shots).map_err(|e| e.to_string())?;
         host.push_output("LS_RESECT — angle-only three-point (Tienstra):");
         host.push_output(&format!("  station (E,N) : {:.4}, {:.4}", r.station.0, r.station.1));
         host.push_output(&format!(
@@ -2660,14 +3149,25 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
             "angle-only three-point \u{b7} orient {:.3}\u{b0} \u{b7} amplification {:.1}x",
             r.orientation_deg, r.amplification
         );
-        (r.station, cap)
+        let outcome = ResectOutcome {
+            station: r.station,
+            method: "three_point",
+            orientation_deg: r.orientation_deg,
+            scale: None,
+            rms: None,
+            residuals: Vec::new(),
+            amplification: Some(r.amplification),
+            warning: (r.amplification > resection::DANGER_CIRCLE_WARN_AMPLIFICATION)
+                .then(|| "near the danger circle".to_string()),
+            drawn_rays: 0,
+        };
+        (r.station, cap, outcome)
     } else {
-        host.push_error(&format!(
-            "LS_RESECT: need >=2 distance shots (combined) or exactly 3 angle shots \
+        return Err(format!(
+            "need >=2 distance shots (combined) or exactly 3 angle shots \
              (three-point); got {} shots, {with_dist} with distances.",
             shots.len()
         ));
-        return;
     };
     // Survey points need a visible point style.
     {
@@ -2687,7 +3187,7 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
         "LS-RESECT-STATION",
     );
     let mut spread = 0.0_f64;
-    for s in &shots {
+    for s in shots {
         add_on_layer(
             host,
             EntityType::Point(CadPoint::at(Vector3::new(s.known.0, s.known.1, 0.0))),
@@ -2729,6 +3229,47 @@ fn resect(host: &mut dyn HostApi, cmd: &str) {
         let svg = viz::resection_anim_svg(&knowns, &names, station, &caption);
         write_anim_file(host, "resection", &svg);
     }
+    outcome.drawn_rays = shots.len();
+    Ok(outcome)
+}
+
+/// Shots typed as `<point>,<direction>[,<distance>]`, one per whitespace-
+/// separated token, to Land Survey points in the drawing. Directions are
+/// decimal degrees; a missing or empty distance makes the shot angle-only.
+fn typed_resection_shots(
+    points: &[(codec::Handle, pnezd::PnezdPoint)],
+    arg: &str,
+) -> Result<Vec<resection::ResectionShot>, String> {
+    let mut shots = Vec::new();
+    for tok in arg.split_whitespace() {
+        let fields: Vec<&str> = tok.split(',').map(str::trim).collect();
+        if !(2..=3).contains(&fields.len()) {
+            return Err(format!("\"{tok}\" is not <point>,<direction>[,<distance>]"));
+        }
+        let p = point_by_number(points, fields[0])
+            .ok_or_else(|| format!("no Land Survey point numbered \"{}\" in the drawing", fields[0]))?;
+        let direction_deg = fields[1]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("direction \"{}\" in \"{tok}\" is not a number", fields[1]))?;
+        let distance = match fields.get(2).filter(|d| !d.is_empty()) {
+            None => None,
+            Some(d) => Some(
+                d.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("distance \"{d}\" in \"{tok}\" is not a positive number"))?,
+            ),
+        };
+        shots.push(resection::ResectionShot {
+            known: (p.easting, p.northing),
+            direction_deg,
+            distance,
+            name: p.number.clone(),
+        });
+    }
+    Ok(shots)
 }
 
 /// Draw the Helmert application as discrete stages so the transform can be seen:
@@ -3967,6 +4508,64 @@ mod tests {
         }
         std::fs::write(&path, text).expect("write pnezd");
         path
+    }
+
+    /// #89: order keywords are read before the path (as the ribbon's
+    /// "Import PENZD" picker sends them) as well as after it.
+    #[test]
+    fn pnezd_args_take_keywords_on_either_side() {
+        let a = pnezd_args("PENZD /tmp/my points.csv");
+        assert_eq!(a.path, "/tmp/my points.csv");
+        assert_eq!(a.fmt, pnezd::Format::penzd());
+
+        let a = pnezd_args("/tmp/my points.csv penzd detail Preview");
+        assert_eq!(a.path, "/tmp/my points.csv");
+        assert_eq!(a.fmt, pnezd::Format::penzd());
+        assert!(a.detail && a.preview);
+
+        let a = pnezd_args("penzd preview C:\\Survey\\job 1.txt");
+        assert_eq!(a.path, "C:\\Survey\\job 1.txt");
+        assert_eq!(a.fmt, pnezd::Format::penzd());
+        assert!(a.preview && !a.detail);
+
+        // A lone word is the path, and words inside the path are left alone.
+        assert_eq!(pnezd_args("penzd").path, "penzd");
+        let a = pnezd_args("/data/penzd exports/pts.csv");
+        assert_eq!(a.path, "/data/penzd exports/pts.csv");
+        assert_eq!(a.fmt, pnezd::Format::pnezd());
+    }
+
+    /// #89: the "Import PENZD" button dispatches `LS_PNEZD PENZD <path>`, and
+    /// that reads the second column as easting.
+    #[test]
+    fn penzd_button_imports_easting_first() {
+        use ocs_plugin_api::ribbon::{CadModule, ModuleEvent, RibbonItem, ToolDef};
+        let _lock = finish_lock();
+        let src = std::env::temp_dir().join(format!("ls_penzd_btn_{}.csv", std::process::id()));
+        std::fs::write(&src, "1,1000.000,5000.000,100.00,IP\n2,1036.000,5010.000,101.25,IP\n").unwrap();
+
+        let command = crate::ribbon::LandSurveyModule
+            .ribbon_groups()
+            .iter()
+            .flat_map(|g| g.tools.iter())
+            .find_map(|t| match t {
+                RibbonItem::LargeTool(ToolDef {
+                    id: "LS_PENZD",
+                    event: ModuleEvent::PluginFileDialog { command, .. },
+                    ..
+                }) => Some(command.clone()),
+                _ => None,
+            })
+            .expect("Import PENZD button");
+        let mut host = TestHost::new();
+        assert!(dispatch_verb(&mut host, "LS_PNEZD", &format!("{command} {}", src.display())));
+        let _ = std::fs::remove_file(&src);
+
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        let points = survey_points(&host);
+        assert_eq!(points.len(), 2, "{:?}", host.log);
+        let p1 = &points.iter().find(|(_, p)| p.number == "1").unwrap().1;
+        assert_eq!((p1.easting, p1.northing), (1000.0, 5000.0));
     }
 
     /// #38: a large import goes through `add_entities` in chunks, with no
@@ -5852,6 +6451,264 @@ SS,OP33,FP27,AR0.00000,ZE93.43130,SD45.3524,--CHK 27
 
     fn label_handle(host: &TestHost, number: &str) -> codec::Handle {
         *label_numbers(host).iter().find(|(_, n)| n.as_str() == number).unwrap().0
+    }
+
+    /// How many TIN edges are drawn for surface `name`.
+    fn tin_edges(host: &TestHost, name: &str) -> usize {
+        host.doc
+            .entities()
+            .filter(|e| matches!(e, EntityType::Line(_)))
+            .filter(|e| matches!(surface_tag(e), Some((n, "TIN")) if n == name))
+            .count()
+    }
+
+    /// #89: LS_SURFACE without a file builds from the selected drawing
+    /// points; rebuilding under the same name replaces the old edges.
+    #[test]
+    fn surface_from_selected_points() {
+        let _lock = finish_lock();
+        let (mut host, _) = five_point_drawing("surf_sel");
+        host.selected = ["1", "2", "3", "4"].iter().map(|n| point_handle(&host, n)).collect();
+        assert!(dispatch_verb(&mut host, "LS_SURFACE", "LS_SURFACE name=t89sel"));
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        assert_eq!(crate::state::state().get_surface("T89SEL").map(|s| s.nodes.len()), Some(4));
+        let first = tin_edges(&host, "T89SEL");
+        assert!(first >= 5, "{first} edges");
+
+        // A selected label stands for its point.
+        host.selected = vec![
+            point_handle(&host, "1"),
+            point_handle(&host, "2"),
+            point_handle(&host, "3"),
+            point_handle(&host, "4"),
+            label_handle(&host, "5"),
+        ];
+        assert!(dispatch_verb(&mut host, "LS_SURFACE", "LS_SURFACE name=T89SEL"));
+        assert_eq!(crate::state::state().get_surface("T89SEL").map(|s| s.nodes.len()), Some(5));
+        let second = tin_edges(&host, "T89SEL");
+        assert_eq!(second, crate::state::state().get_surface("T89SEL").unwrap().edges().len());
+        assert!(host.log.last().unwrap().contains(&format!("replaced {first} old edges")), "{:?}", host.log.last());
+        // LS_VOLUME / LS_DATUM find it in the drawing by name.
+        assert_eq!(find_surface_in_document(&host.doc, "t89sel").map(|(_, s)| s.nodes.len()), Some(5));
+    }
+
+    /// #89: with nothing selected, LS_SURFACE gathers a selection and Enter
+    /// dispatches the build.
+    #[test]
+    fn surface_prompts_for_a_selection() {
+        use ocs_plugin_api::host::CommandStep;
+        let _lock = finish_lock();
+        let (mut host, _) = five_point_drawing("surf_pick");
+        assert!(dispatch_verb(&mut host, "LS_SURFACE", "LS_SURFACE"));
+        let mut pick = host.interactive.take().expect("selection prompt");
+        assert!(pick.is_selection_gathering() && pick.accepts_drag_selection());
+
+        let two = vec![point_handle(&host, "1"), point_handle(&host, "2")];
+        assert!(matches!(pick.on_selection_complete(two), CommandStep::NeedPoint));
+        assert!(matches!(pick.on_enter(), CommandStep::NeedPoint), "two points must not build");
+        assert!(pick.prompt().contains("at least 3"), "{}", pick.prompt());
+
+        let all: Vec<_> = survey_points(&host).into_iter().map(|(h, _)| h).collect();
+        pick.on_selection_complete(all);
+        let CommandStep::Dispatch(next) = pick.on_enter() else { panic!("Enter should dispatch the build") };
+        assert_eq!(next, "LS_SURFACE name=POINTS picked");
+        assert!(dispatch_verb(&mut host, "LS_SURFACE", &next));
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        assert_eq!(crate::state::state().get_surface("POINTS").map(|s| s.nodes.len()), Some(5));
+        assert!(tin_edges(&host, "POINTS") > 0);
+    }
+
+    /// Survey points 1..3 and, rotated 30°, scaled 1.0002 and shifted,
+    /// their targets 101..103. Returns the transform `(E, N) -> (E', N')`.
+    fn helmert_drawing() -> (TestHost, impl Fn(f64, f64) -> (f64, f64)) {
+        let (s, th) = (1.0002_f64, 30.0_f64.to_radians());
+        let map = move |e: f64, n: f64| {
+            (s * (th.cos() * e - th.sin() * n) + 250.0, s * (th.sin() * e + th.cos() * n) - 80.0)
+        };
+        let mut host = TestHost::new();
+        for (i, (e, n)) in [(1000.0, 5000.0), (1100.0, 5000.0), (1000.0, 5100.0)].into_iter().enumerate() {
+            let (te, tn) = map(e, n);
+            for (num, e, n) in [(i + 1, e, n), (i + 101, te, tn)] {
+                assert!(dispatch_verb(&mut host, "LS_POINT", &format!("LS_POINT {n} {e} 100 CP number={num}")));
+            }
+        }
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        (host, map)
+    }
+
+    /// #89: typed drawing pairs fit exactly, and `apply` moves the sources
+    /// onto their targets while the targets stay put.
+    #[test]
+    fn helmert_from_typed_point_pairs() {
+        let _lock = finish_lock();
+        let (mut host, map) = helmert_drawing();
+        let before = survey_points(&host);
+        assert!(dispatch_verb(&mut host, "LS_HELMERT", "LS_HELMERT 1=101 2=102 3=103 apply"));
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        assert!(host.log.iter().any(|l| l.contains("pair  1 (1 \u{2192} 101)")), "{:?}", host.log);
+        assert!(host.log.last().unwrap().contains("3 target point(s) and their labels left in place"));
+
+        let after = survey_points(&host);
+        for (_, p) in &after {
+            let (_, was) = before.iter().find(|(_, q)| q.number == p.number).unwrap();
+            let want = if p.number.len() == 3 { (was.easting, was.northing) } else { map(was.easting, was.northing) };
+            assert!((p.easting - want.0).abs() < 1e-6 && (p.northing - want.1).abs() < 1e-6, "{} at {:?}", p.number, (p.easting, p.northing));
+        }
+
+        host.log.clear();
+        assert!(dispatch_verb(&mut host, "LS_HELMERT", "LS_HELMERT 1=999 2=102"));
+        assert!(host.log.last().unwrap().contains("no Land Survey point numbered \"999\""), "{:?}", host.log);
+    }
+
+    /// #89: with no pairs, LS_HELMERT picks source then target, and Enter
+    /// dispatches the fit with the mode.
+    #[test]
+    fn helmert_picks_pairs() {
+        use ocs_plugin_api::host::CommandStep;
+        let _lock = finish_lock();
+        let (mut host, _) = helmert_drawing();
+        assert!(dispatch_verb(&mut host, "LS_HELMERT", "LS_HELMERT stages"));
+        let mut pick = host.interactive.take().expect("pick prompt");
+        assert!(pick.needs_object_pick());
+        let h = |n: &str| point_handle(&host, n);
+
+        pick.on_object_pick(h("1"), [0.0; 3]);
+        assert!(pick.prompt().contains("target point for 1"), "{}", pick.prompt());
+        pick.on_object_pick(h("1"), [0.0; 3]);
+        assert!(pick.prompt().contains("pick a different target"), "{}", pick.prompt());
+        pick.on_object_pick(h("101"), [0.0; 3]);
+        assert!(matches!(pick.on_enter(), CommandStep::NeedPoint), "one pair must not fit");
+        pick.on_object_pick(h("2"), [0.0; 3]);
+        pick.on_object_pick(h("102"), [0.0; 3]);
+        let CommandStep::Dispatch(next) = pick.on_enter() else { panic!("Enter should dispatch the fit") };
+        assert_eq!(next, "LS_HELMERT picked stages");
+
+        assert!(dispatch_verb(&mut host, "LS_HELMERT", &next));
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        assert!(host.log.iter().any(|l| l.contains("pair  2 (2 \u{2192} 102)")), "{:?}", host.log);
+        assert!(host.log.iter().any(|l| l.contains("stage entities")), "{:?}", host.log);
+    }
+
+    /// #89: shots typed to drawing points solve the station.
+    #[test]
+    fn resect_from_typed_shots() {
+        let _lock = finish_lock();
+        let mut host = TestHost::new();
+        let knowns = [(1, 1000.0, 5000.0), (2, 1100.0, 5000.0), (3, 1050.0, 5100.0)];
+        for (num, e, n) in knowns {
+            assert!(dispatch_verb(&mut host, "LS_POINT", &format!("LS_POINT {n} {e} 100 CP number={num}")));
+        }
+        let (se, sn) = (1040.0_f64, 5030.0_f64);
+        let shots: Vec<String> = knowns
+            .iter()
+            .map(|(num, e, n)| {
+                let az = (e - se).atan2(n - sn).to_degrees().rem_euclid(360.0);
+                format!("{num},{az:.8},{:.6}", (e - se).hypot(n - sn))
+            })
+            .collect();
+        assert!(dispatch_verb(&mut host, "LS_RESECT", &format!("LS_RESECT {}", shots.join(" "))));
+        assert!(!host.log.iter().any(|l| l.starts_with("ERROR")), "{:?}", host.log);
+        assert!(host.log.iter().any(|l| l.contains("station (E,N) : 1040.0000, 5030.0000")), "{:?}", host.log);
+
+        host.log.clear();
+        assert!(dispatch_verb(&mut host, "LS_RESECT", "LS_RESECT 1,10,50 9,20,50"));
+        assert!(host.log.last().unwrap().contains("no Land Survey point numbered \"9\""), "{:?}", host.log);
+    }
+
+    /// Run AI tool `name` and parse its JSON result.
+    fn call_tool(host: &mut TestHost, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        crate::tools::call(host, name, &args.to_string()).map(|text| serde_json::from_str(&text).expect("tool result is JSON"))
+    }
+
+    /// Every tool has a client-addressable name and an object schema that parses.
+    #[test]
+    fn tool_schemas_are_object_json() {
+        let tools = crate::tools::tools();
+        assert_eq!(tools.len(), 3);
+        for t in &tools {
+            assert!(t.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'), "{}", t.name);
+            let schema: serde_json::Value = serde_json::from_str(&t.input_schema)
+                .unwrap_or_else(|e| panic!("{} schema: {e}\n{}", t.name, t.input_schema));
+            assert_eq!(schema["type"], "object", "{}", t.name);
+            assert_eq!(schema["additionalProperties"], false, "{}", t.name);
+        }
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 3, "tool names repeat");
+    }
+
+    /// #89 tools: `ls_build_surface` builds from listed point numbers
+    /// (strings or integers) and refuses an unknown one.
+    #[test]
+    fn tool_builds_surface_from_listed_points() {
+        let _lock = finish_lock();
+        let (mut host, _) = five_point_drawing("tool_surf");
+        let out = call_tool(&mut host, "ls_build_surface", serde_json::json!({"name": "t89tool", "points": ["1", "2", 3, "4"]})).unwrap();
+        assert_eq!(out["surface"], "T89TOOL");
+        assert_eq!(out["source"], "points");
+        assert_eq!(out["points"], 4);
+        assert_eq!(out["edges"].as_u64().unwrap() as usize, tin_edges(&host, "T89TOOL"));
+        assert!(out["plan_area"].as_f64().unwrap() > 0.0);
+
+        // Nothing listed or selected: every point.
+        let out = call_tool(&mut host, "ls_build_surface", serde_json::json!({"name": "t89tool"})).unwrap();
+        assert_eq!((out["source"].as_str(), out["points"].as_u64()), (Some("all"), Some(5)));
+        assert!(out["replaced_edges"].as_u64().unwrap() > 0);
+
+        let err = call_tool(&mut host, "ls_build_surface", serde_json::json!({"points": ["1", "2", "77"]})).unwrap_err();
+        assert!(err.contains("\"77\""), "{err}");
+        assert!(call_tool(&mut host, "ls_nope", serde_json::json!({})).unwrap_err().contains("unknown tool"));
+    }
+
+    /// #89 tools: `ls_helmert` returns the fit and applies it with the
+    /// targets kept in place.
+    #[test]
+    fn tool_helmert_fits_and_applies() {
+        let _lock = finish_lock();
+        let (mut host, map) = helmert_drawing();
+        let pairs = serde_json::json!([{"source": 1, "target": "101"}, {"source": "2", "target": 102}, {"source": "3", "target": "103"}]);
+        let out = call_tool(&mut host, "ls_helmert", serde_json::json!({"pairs": pairs})).unwrap();
+        assert!((out["scale"].as_f64().unwrap() - 1.0002).abs() < 1e-9, "{out}");
+        assert!((out["rotation_deg"].as_f64().unwrap() - 30.0).abs() < 1e-7, "{out}");
+        assert!(out["rms"].as_f64().unwrap() < 1e-6);
+        assert_eq!(out["residuals"][1]["source"], "2");
+        assert!(out["applied_entities"].is_null());
+
+        let out = call_tool(&mut host, "ls_helmert", serde_json::json!({"pairs": pairs, "mode": "apply"})).unwrap();
+        assert_eq!(out["kept_target_points"], 3);
+        assert!(out["applied_entities"].as_u64().unwrap() >= 3);
+        let p1 = survey_points(&host).into_iter().find(|(_, p)| p.number == "1").unwrap().1;
+        let want = map(1000.0, 5000.0);
+        assert!((p1.easting - want.0).abs() < 1e-6 && (p1.northing - want.1).abs() < 1e-6);
+    }
+
+    /// #89 tools: `ls_resect` returns the solved station.
+    #[test]
+    fn tool_resect_returns_the_station() {
+        let _lock = finish_lock();
+        let mut host = TestHost::new();
+        let knowns = [(1, 1000.0, 5000.0), (2, 1100.0, 5000.0), (3, 1050.0, 5100.0)];
+        for (num, e, n) in knowns {
+            assert!(dispatch_verb(&mut host, "LS_POINT", &format!("LS_POINT {n} {e} 100 CP number={num}")));
+        }
+        let (se, sn) = (1040.0_f64, 5030.0_f64);
+        let shots: Vec<serde_json::Value> = knowns
+            .iter()
+            .map(|(num, e, n)| {
+                serde_json::json!({
+                    "point": num,
+                    "direction": (e - se).atan2(n - sn).to_degrees().rem_euclid(360.0),
+                    "distance": (e - se).hypot(n - sn),
+                })
+            })
+            .collect();
+        let out = call_tool(&mut host, "ls_resect", serde_json::json!({"shots": shots})).unwrap();
+        assert_eq!(out["method"], "combined");
+        assert!((out["station"]["e"].as_f64().unwrap() - se).abs() < 1e-6, "{out}");
+        assert!((out["station"]["n"].as_f64().unwrap() - sn).abs() < 1e-6, "{out}");
+        assert_eq!(out["rays"], 3);
+        assert_eq!(out["residuals"].as_array().unwrap().len(), 3);
     }
 
     #[test]

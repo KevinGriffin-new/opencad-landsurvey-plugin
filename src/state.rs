@@ -77,6 +77,12 @@ pub struct LandSurveyState {
     /// The field-to-finish code library (`LS_LIBRARY LOAD`) and the file it
     /// came from.
     pub code_library: Option<(String, landsurvey::library::Library)>,
+    /// Points gathered by an interactive `LS_SURFACE`, handed to the
+    /// `LS_SURFACE ... picked` command it dispatches when it ends (#89).
+    pub picked_points: Option<Vec<landsurvey::pnezd::PnezdPoint>>,
+    /// Source → target pairs picked by an interactive `LS_HELMERT`, handed to
+    /// the `LS_HELMERT picked` command it dispatches when it ends (#89).
+    pub picked_pairs: Option<Vec<(landsurvey::pnezd::PnezdPoint, landsurvey::pnezd::PnezdPoint)>>,
 }
 
 impl LandSurveyState {

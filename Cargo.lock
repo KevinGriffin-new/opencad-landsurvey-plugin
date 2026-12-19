@@ -598,6 +598,7 @@ dependencies = [
  "landsurvey",
  "ocs_plugin_api",
  "opencaddocument",
+ "serde_json",
 ]
 
 [[package]]
