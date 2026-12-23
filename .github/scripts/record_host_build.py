@@ -42,6 +42,21 @@ def gh(*args, attempts=4):
             time.sleep(5 * 2 ** (attempt - 1))
 
 
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# How the runner prints the script of a step, as opposed to its output.
+ECHOED_COMMAND = re.compile(r"^(\ufeff?\S+ )?\x1b\[36;1m.*$\n?", re.M)
+
+
+def job_log(repo, job_id):
+    """One job's log, without echoed commands or color codes. Works while the
+    rest of the run is still going, which `gh run view --log` does not."""
+    # Newer gh refuses to output escape sequences, which every Actions log has,
+    # unless told to; older gh does not know the flag.
+    flags = ["--allow-escape-sequences"] if "--allow-escape-sequences" in gh("api", "--help") else []
+    log = gh("api", *flags, f"repos/{repo}/actions/jobs/{job_id}/logs")
+    return ANSI.sub("", ECHOED_COMMAND.sub("", log))
+
+
 def parse_time(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
@@ -167,7 +182,7 @@ def fetch_release_runs(release):
 def run_compiler(jobs):
     """The one compiler every platform build in the run used. Logs are read
     per job, so a job that never built cannot spoil the download."""
-    logs = [gh("api", f"repos/{REPO}/actions/jobs/{job['id']}/logs") for job in jobs
+    logs = [job_log(REPO, job["id"]) for job in jobs
             if bare_name(job).startswith("build-") and job["conclusion"] == "success"]
     return compiler_from_log("\n".join(logs))
 

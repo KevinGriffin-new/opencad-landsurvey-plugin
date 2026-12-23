@@ -8,7 +8,7 @@ import argparse
 import json
 import re
 
-from record_host_build import gh
+from record_host_build import gh, job_log
 
 MAX_LINES = 15
 MAX_LINE = 600
@@ -59,4 +59,4 @@ if __name__ == "__main__":
     p.add_argument("--run", required=True)
     args = p.parse_args()
     jobs = json.loads(gh("api", f"repos/{args.repo}/actions/runs/{args.run}/jobs?per_page=100"))["jobs"]
-    print(summarize(jobs, lambda job: gh("api", f"repos/{args.repo}/actions/jobs/{job['id']}/logs")))
+    print(summarize(jobs, lambda job: job_log(args.repo, job["id"])))

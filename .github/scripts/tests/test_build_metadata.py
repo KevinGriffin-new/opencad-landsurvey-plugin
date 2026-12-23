@@ -5,7 +5,7 @@ import tomllib
 import pytest
 from build_metadata import generate, validate
 import record_host_build
-from record_host_build import (check_compat_compiler, compiler_from_log, gh, not_ready_reason, parse_time,
+from record_host_build import (check_compat_compiler, compiler_from_log, gh, job_log, not_ready_reason, parse_time,
                                select_release_run, write_host_record)
 from windows_smoke import check_replies
 import repin_gates as gates
@@ -243,6 +243,22 @@ def test_gh_retries_then_gives_up(monkeypatch):
     calls.clear()
     with pytest.raises(record_host_build.subprocess.CalledProcessError):
         gh("api", "x", attempts=2)
+
+
+@pytest.mark.parametrize("help_text, flagged", [("--allow-escape-sequences  Allow", True), ("--jq string", False)])
+def test_job_log_reads_with_old_and_new_gh(monkeypatch, help_text, flagged):
+    # The runner's gh refuses escape sequences without the flag; older ones
+    # reject the flag. The echoed script and the colors are not output.
+    raw = ("2026-01-01T00:00:00.1Z \x1b[36;1mrustc --version\x1b[0m\n"
+           "2026-01-01T00:00:00.2Z \x1b[1m\x1b[31merror\x1b[0m: could not compile\n")
+
+    def fake(*args):
+        if "--help" in args:
+            return help_text
+        assert ("--allow-escape-sequences" in args) == flagged
+        return raw
+    monkeypatch.setattr(record_host_build, "gh", fake)
+    assert job_log("o/r", 1) == "2026-01-01T00:00:00.2Z error: could not compile\n"
 
 
 def test_unsettled_release_is_deferred_but_not_forever():
