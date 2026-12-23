@@ -18,7 +18,9 @@ name: repin
 #   - the end-to-end check fails                   (built host won't load us)
 #   - the diff is not purely mechanical            (someone added source)
 #
-# Any of those stops the release, leaves the PR open, and opens a GitHub issue.
+# Any of those stops the release and opens a GitHub issue naming the failed step.
+# The issue closes itself once the pin is current again. A release upstream is
+# still building is not a failure: detect leaves it for the next scheduled run.
 # Nine consecutive nightly failures once went unnoticed as red runs alone, so
 # escalation is a durable artifact, not a status colour.
 #
@@ -31,6 +33,9 @@ name: repin
 on:
   schedule:
     - cron: "17 6 * * *"
+    # Second pass: picks up a release the first one found still building, and
+    # retries anything transient. A no-op when the pin is already current.
+    - cron: "17 18 * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -56,6 +61,7 @@ jobs:
       repin: ${{ steps.check.outputs.repin }}
       tag: ${{ steps.check.outputs.tag }}
       host_sha: ${{ steps.check.outputs.host_sha }}
+      current: ${{ steps.check.outputs.current }}
     steps:
       - uses: actions/checkout@v5
       - name: Compare latest upstream release against the current pin
@@ -75,6 +81,7 @@ jobs:
           if [ "$SHA" = "$CURRENT" ] && [ "$DRY_RUN" != "true" ]; then
             echo "Pin is current — nothing to do."
             echo "repin=false" >> "$GITHUB_OUTPUT"
+            echo "current=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$SHA" = "$CURRENT" ]; then
@@ -88,6 +95,17 @@ jobs:
             echo "Branch repin/$TAG already exists — PR pending or handled."
             echo "repin=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # Upstream publishes the release first and uploads its assets over the
+          # next hour or two, sometimes across a rebuild. Starting in that window
+          # fails for no reason a human could act on.
+          if [ "$DRY_RUN" != "true" ]; then
+            READY=$(python3 .github/scripts/record_host_build.py --tag "$TAG" --check-ready)
+            echo "$READY"
+            if grep -qx "ready=false" <<<"$READY"; then
+              echo "repin=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           echo "repin=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -440,16 +458,18 @@ jobs:
   # once went unnoticed — so leave a durable, self-explaining artifact.
   #
   # Rather than restate the list of things that might have gone wrong, this job
-  # re-runs the read-only gates and reports what they actually say. Exit 2 means
-  # a parser here cannot read upstream's shape (a bug in this repo); exit 1 means
-  # the gates read it fine and a human has a decision; all-green means the break
-  # is downstream, in the build, tests, or end-to-end check.
+  # quotes the step GitHub recorded as failed, and re-runs the read-only gates to
+  # say what kind of problem it is. Exit 2 means a parser here cannot read
+  # upstream's shape (a bug in this repo); exit 1 means the gates read it fine
+  # and a human has a decision; all-green means the failed step is the lead.
   escalate:
     needs: [detect, repin]
     if: failure() && needs.detect.outputs.repin == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
+      actions: read  # the failed job's steps and log
     env:
       TAG: ${{ needs.detect.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
@@ -457,8 +477,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Name the failed step
+        continue-on-error: true
+        run: |
+          python3 .github/scripts/failure_summary.py \
+            --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" | tee /tmp/failure.md
+
+      # Neither this nor the step above may stop the issue from being opened.
       - name: Re-run the read-only gates to classify the failure
         id: why
+        continue-on-error: true
         run: |
           set -euo pipefail
           gh api "repos/$UPSTREAM/contents/Cargo.toml?ref=$TAG" \
@@ -498,6 +526,10 @@ jobs:
         run: |
           set -euo pipefail
           TITLE="repin blocked: host $TAG needs a human"
+          FAILURE=$(cat /tmp/failure.md 2>/dev/null || true)
+          FAILURE=${FAILURE:-"(could not read the failed step; open the run log)"}
+          GATE_OUTPUT=$(cat /tmp/gates.txt 2>/dev/null || true)
+          GATE_OUTPUT=${GATE_OUTPUT:-"(the gates could not be re-run)"}
 
           case "$VERDICT" in
             parser)
@@ -522,10 +554,13 @@ jobs:
           the host no longer accepts our \`api_version\`. The gate output below
           names which."
               ;;
+            downstream)
+              DIAGNOSIS="**The manifest gates are green**, so upstream's manifests are
+          not the problem. The failed step above is where to start."
+              ;;
             *)
-              DIAGNOSIS="**Every read-only gate is green**, so the break is downstream of
-          them: the build, \`cargo test --workspace --locked\`, the host build, or
-          the end-to-end check. Open the run log and look at the failing step."
+              DIAGNOSIS="**The manifest gates could not be re-run** to classify this.
+          The failed step above is where to start."
               ;;
           esac
 
@@ -535,18 +570,20 @@ jobs:
 
           **Run:** $RUN_URL
 
+          $FAILURE
+
           $DIAGNOSIS
 
           <details><summary>Gate output</summary>
 
           \`\`\`
-          $(cat /tmp/gates.txt)
+          $GATE_OUTPUT
           \`\`\`
 
           </details>
 
           This issue is updated, not duplicated, on repeated failures for the
-          same upstream tag. Close it once the re-pin lands.
+          same upstream tag, and closed automatically once the re-pin lands.
           EOF
           )
 
@@ -559,11 +596,44 @@ jobs:
 
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" \
-              --body "Still blocked as of $RUN_URL ($VERDICT)"
+              --body "Still blocked as of $RUN_URL (${VERDICT:-unclassified})
+
+          $FAILURE"
             echo "commented on #$EXISTING"
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
           fi
+
+  # Close what `escalate` opened once it is no longer true, whether the bot
+  # landed the re-pin or a human did (then the next run finds the pin current).
+  # On the latest release every older blocked issue is superseded as well; a run
+  # for one hand-picked tag only speaks for that tag.
+  resolve:
+    needs: [detect, repin]
+    if: >-
+      !cancelled() && !inputs.dry_run &&
+      (needs.detect.outputs.current == 'true' || needs.repin.outputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ONLY_TAG: ${{ inputs.tag }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Close resolved escalation issues
+        run: |
+          set -euo pipefail
+          PREFIX="repin blocked: host ${ONLY_TAG:+$ONLY_TAG }"
+          export PREFIX
+          # REST, because `gh issue list --author app/github-actions` finds nothing.
+          gh api -X GET "repos/$GITHUB_REPOSITORY/issues" -f state=open \
+            -f "creator=github-actions[bot]" -f per_page=100 \
+            --jq '.[] | select(.title | startswith(env.PREFIX)) | .number' > /tmp/resolved
+          while read -r n; do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" \
+              --comment "The pin is current again as of $RUN_URL, so this is resolved."
+          done < /tmp/resolved
 
   # The re-pin merged and tagged, but release.yml failed (e.g. notarization).
   # `escalate` cannot see this: it only needs [detect, repin]. And the next
