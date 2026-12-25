@@ -1,8 +1,8 @@
 {
-  "tag": "v2026.51",
-  "commit": "ea0f51e65c546198bba333c95afff016d5f1866f",
+  "tag": "v2026.52",
+  "commit": "a9f1cba740f1cf0665d356f4d4ab710a8258600b",
   "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-  "release_run": 49206064872,
-  "windows_asset": "OpenCADStudio-v2026.51-windows-x86_64-portable.exe",
-  "windows_sha256": "3ede690dcf5d51f4b856e0196f9e87ab885cd983b57d951dfdd806d0d6dc956b"
+  "release_run": 50733977674,
+  "windows_asset": "OpenCADStudio-v2026.52-windows-x86_64-portable.exe",
+  "windows_sha256": "4317237e1d1175c55481669480e8cadeb05a71cf91c09a83e31972c130a4b3c6"
 }
